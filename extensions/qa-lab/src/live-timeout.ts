@@ -26,6 +26,9 @@ export function resolveQaLiveTurnTimeoutMs(
   modelRef = profile.primaryModel,
 ) {
   if (profile.providerMode === "mock-openai") {
+    if (isGptFiveModel(modelRef)) {
+      return Math.max(fallbackMs, 45_000);
+    }
     return fallbackMs;
   }
   if (isClaudeOpusModel(modelRef)) {

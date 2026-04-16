@@ -15,6 +15,7 @@ const WS_REJECT_TIMEOUT_MS = 2_000;
 const WS_CONNECT_TIMEOUT_MS = 5_000;
 const HTTP_REQUEST_TIMEOUT_MS = 5_000;
 const SERVER_CLOSE_TIMEOUT_MS = 5_000;
+const HTTP_REQUEST_MAX_ATTEMPTS = 2;
 
 function isConnectionReset(value: unknown): boolean {
   let current: unknown = value;
@@ -31,19 +32,34 @@ function isConnectionReset(value: unknown): boolean {
   return false;
 }
 
-async function fetchCanvas(input: string, init?: RequestInit): Promise<Response> {
+function isAbortError(value: unknown): boolean {
+  return value instanceof Error && value.name === "AbortError";
+}
+
+async function fetchCanvasAttempt(input: string, init?: RequestInit): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), HTTP_REQUEST_TIMEOUT_MS);
   try {
     return await fetch(input, { ...init, signal: controller.signal });
-  } catch (err) {
-    if (isConnectionReset(err)) {
-      return await fetch(input, { ...init, signal: controller.signal });
-    }
-    throw err;
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchCanvas(input: string, init?: RequestInit): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= HTTP_REQUEST_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      return await fetchCanvasAttempt(input, init);
+    } catch (err) {
+      lastError = err;
+      if (attempt < HTTP_REQUEST_MAX_ATTEMPTS && (isConnectionReset(err) || isAbortError(err))) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError ?? new Error("fetchCanvas exhausted retries");
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
