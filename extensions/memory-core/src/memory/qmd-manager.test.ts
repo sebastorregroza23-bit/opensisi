@@ -1145,7 +1145,7 @@ describe("QmdMemoryManager", () => {
         backend: "qmd",
         qmd: {
           includeDefaultMemory: false,
-          searchMode: "query",
+          searchMode: "search",
           update: {
             interval: "0s",
             debounceMs: 0,
@@ -4197,6 +4197,11 @@ describe("QmdMemoryManager", () => {
         snippet: "fallback hit",
       }),
     ]);
+    expect(spawnMock).toHaveBeenCalledWith(
+      "qmd",
+      expect.arrayContaining(["query"]),
+      expect.anything(),
+    );
     await manager.close();
   });
 

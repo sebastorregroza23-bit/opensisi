@@ -1109,6 +1109,7 @@ export class QmdMemoryManager implements MemorySearchManager {
     }
     if (mcporterEnabled && parsed.length === 0) {
       searchFallbackReason = "mcporter-empty-result";
+      const fallbackSearchCommand = "query";
       try {
         parsed =
           collectionNames.length > 1
@@ -1116,10 +1117,10 @@ export class QmdMemoryManager implements MemorySearchManager {
                 trimmed,
                 limit,
                 collectionNames,
-                qmdSearchCommand,
+                fallbackSearchCommand,
               )
             : await (async () => {
-                const fallbackArgs = this.buildSearchArgs(qmdSearchCommand, trimmed, limit);
+                const fallbackArgs = this.buildSearchArgs(fallbackSearchCommand, trimmed, limit);
                 fallbackArgs.push(...this.buildCollectionFilterArgs(collectionNames));
                 const fallback = await this.runQmd(fallbackArgs, {
                   timeoutMs: this.qmd.limits.timeoutMs,
