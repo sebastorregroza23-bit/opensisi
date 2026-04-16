@@ -15,7 +15,6 @@ import {
   resolveStateDir,
   writeFileWithinRoot,
   type OpenClawConfig,
-  type ResolvedMemorySearchSyncConfig,
 } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import {
   buildSessionEntry,
@@ -256,7 +255,7 @@ export class QmdMemoryManager implements MemorySearchManager {
   private readonly xdgCacheHome: string;
   private readonly indexPath: string;
   private readonly env: NodeJS.ProcessEnv;
-  private readonly syncSettings: ResolvedMemorySearchSyncConfig | null;
+  private readonly syncSettings: ReturnType<typeof resolveMemorySearchSyncConfig>;
   private readonly managedCollectionNames: string[];
   private readonly collectionRoots = new Map<string, CollectionRoot>();
   private readonly sources = new Set<MemorySource>();
@@ -1107,6 +1106,19 @@ export class QmdMemoryManager implements MemorySearchManager {
         throw err instanceof Error ? err : new Error(String(err));
       }
       parsed = await runSearchAttempt(false);
+    }
+    if (mcporterEnabled && parsed.length === 0) {
+      parsed =
+        collectionNames.length > 1
+          ? await this.runQueryAcrossCollections(trimmed, limit, collectionNames, qmdSearchCommand)
+          : await (async () => {
+              const fallbackArgs = this.buildSearchArgs(qmdSearchCommand, trimmed, limit);
+              fallbackArgs.push(...this.buildCollectionFilterArgs(collectionNames));
+              const fallback = await this.runQmd(fallbackArgs, {
+                timeoutMs: this.qmd.limits.timeoutMs,
+              });
+              return parseQmdQueryJson(fallback.stdout, fallback.stderr);
+            })();
     }
     const results: MemorySearchResult[] = [];
     for (const entry of parsed) {

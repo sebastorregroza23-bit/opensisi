@@ -4138,6 +4138,60 @@ describe("QmdMemoryManager", () => {
     }
   });
 
+  it("falls back to direct qmd query when mcporter returns an empty result set", async () => {
+    cfg = {
+      ...cfg,
+      memory: {
+        backend: "qmd",
+        qmd: {
+          includeDefaultMemory: false,
+          searchMode: "query",
+          update: { interval: "0s", debounceMs: 60_000, onBoot: false },
+          paths: [{ path: workspaceDir, pattern: "**/*.md", name: "workspace" }],
+          mcporter: { enabled: true, serverName: "qmd", startDaemon: false },
+        },
+      },
+    } as OpenClawConfig;
+
+    spawnMock.mockImplementation((cmd: string, args: string[]) => {
+      const child = createMockChild({ autoClose: false });
+      if (isMcporterCommand(cmd) && args[0] === "call") {
+        emitAndClose(child, "stdout", JSON.stringify({ results: [] }));
+        return child;
+      }
+      if (cmd === "qmd" && args[0] === "query") {
+        emitAndClose(
+          child,
+          "stdout",
+          JSON.stringify([
+            {
+              docid: path.join(workspaceDir, "file.md"),
+              file: path.join(workspaceDir, "file.md"),
+              collection: "workspace",
+              score: 0.9,
+              snippet: "fallback hit",
+            },
+          ]),
+        );
+        return child;
+      }
+      emitAndClose(child, "stdout", "[]");
+      return child;
+    });
+
+    const { manager } = await createManager();
+    await expect(
+      manager.search("fallback", { sessionKey: "agent:main:slack:dm:u123" }),
+    ).resolves.toEqual([
+      expect.objectContaining({
+        path: "file.md",
+        source: "memory",
+        snippet: "fallback hit",
+      }),
+    ]);
+    await manager.close();
+  });
+
   it("throws when stdout is empty without the no-results marker", async () => {
     spawnMock.mockImplementation((_cmd: string, args: string[]) => {
       if (args[0] === "query") {
