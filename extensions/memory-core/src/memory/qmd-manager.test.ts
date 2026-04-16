@@ -4180,6 +4180,14 @@ describe("QmdMemoryManager", () => {
     });
 
     const { manager } = await createManager();
+    vi.spyOn(
+      manager as unknown as { resolveDocLocation: (docid: string) => Promise<unknown> },
+      "resolveDocLocation",
+    ).mockResolvedValue({
+      rel: "file.md",
+      abs: path.join(workspaceDir, "file.md"),
+      source: "memory",
+    });
     await expect(
       manager.search("fallback", { sessionKey: "agent:main:slack:dm:u123" }),
     ).resolves.toEqual([
