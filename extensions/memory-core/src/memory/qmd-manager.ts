@@ -1108,17 +1108,27 @@ export class QmdMemoryManager implements MemorySearchManager {
       parsed = await runSearchAttempt(false);
     }
     if (mcporterEnabled && parsed.length === 0) {
-      parsed =
-        collectionNames.length > 1
-          ? await this.runQueryAcrossCollections(trimmed, limit, collectionNames, qmdSearchCommand)
-          : await (async () => {
-              const fallbackArgs = this.buildSearchArgs(qmdSearchCommand, trimmed, limit);
-              fallbackArgs.push(...this.buildCollectionFilterArgs(collectionNames));
-              const fallback = await this.runQmd(fallbackArgs, {
-                timeoutMs: this.qmd.limits.timeoutMs,
-              });
-              return parseQmdQueryJson(fallback.stdout, fallback.stderr);
-            })();
+      searchFallbackReason = "mcporter-empty-result";
+      try {
+        parsed =
+          collectionNames.length > 1
+            ? await this.runQueryAcrossCollections(
+                trimmed,
+                limit,
+                collectionNames,
+                qmdSearchCommand,
+              )
+            : await (async () => {
+                const fallbackArgs = this.buildSearchArgs(qmdSearchCommand, trimmed, limit);
+                fallbackArgs.push(...this.buildCollectionFilterArgs(collectionNames));
+                const fallback = await this.runQmd(fallbackArgs, {
+                  timeoutMs: this.qmd.limits.timeoutMs,
+                });
+                return parseQmdQueryJson(fallback.stdout, fallback.stderr);
+              })();
+      } catch (fallbackErr) {
+        log.warn(`qmd direct fallback failed after mcporter empty result: ${String(fallbackErr)}`);
+      }
     }
     const results: MemorySearchResult[] = [];
     for (const entry of parsed) {
