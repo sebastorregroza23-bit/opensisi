@@ -67,6 +67,8 @@ describe("healthCommand (coverage)", () => {
     const recent = createRecentSessionRows();
     callGatewayMock.mockResolvedValueOnce({
       ok: true,
+      state: "ok",
+      reasons: [],
       ts: Date.now(),
       durationMs: 5,
       channels: {
@@ -136,6 +138,8 @@ describe("healthCommand (coverage)", () => {
   it("prints gateway connection details in verbose mode", async () => {
     callGatewayMock.mockResolvedValueOnce({
       ok: true,
+      state: "ok",
+      reasons: [],
       ts: Date.now(),
       durationMs: 5,
       channels: {},

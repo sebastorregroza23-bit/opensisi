@@ -1,6 +1,7 @@
 import { resolveDefaultAgentId } from "../agents/agent-scope.js";
 import { resolveChannelDefaultAccountId } from "../channels/plugins/helpers.js";
 import { getChannelPlugin, listChannelPlugins } from "../channels/plugins/index.js";
+import { buildChannelAccountSnapshot } from "../channels/plugins/status.js";
 import type { ChannelPlugin } from "../channels/plugins/types.plugin.js";
 import type { ChannelAccountSnapshot } from "../channels/plugins/types.public.js";
 import { inspectReadOnlyChannelAccount } from "../channels/read-only-account-inspect.js";
@@ -16,12 +17,14 @@ import { buildChannelAccountBindings, resolvePreferredAccountId } from "../routi
 import { normalizeAgentId } from "../routing/session-key.js";
 import { type RuntimeEnv, writeRuntimeJson } from "../runtime.js";
 import { asNullableRecord } from "../shared/record-coerce.js";
+import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
 import { styleHealthChannelLine } from "../terminal/health-style.js";
 import { isRich } from "../terminal/theme.js";
 import type {
   AgentHealthSummary,
   ChannelAccountHealthSummary,
   ChannelHealthSummary,
+  HealthReason,
   HealthSummary,
 } from "./health.types.js";
 import { logGatewayConnectionDetails } from "./status.gateway-connection.js";
@@ -29,6 +32,7 @@ export type {
   AgentHealthSummary,
   ChannelAccountHealthSummary,
   ChannelHealthSummary,
+  HealthReason,
   HealthSummary,
 } from "./health.types.js";
 
@@ -269,6 +273,108 @@ const formatAccountProbeTiming = (summary: ChannelAccountHealthSummary): string 
   return `${handle}:${accountId}:${timing}`;
 };
 
+const resolveOperationalHealthIssues = (
+  channelId: string,
+  summary: ChannelAccountHealthSummary,
+): HealthReason[] => {
+  const accountId =
+    typeof summary.accountId === "string" && summary.accountId.trim().length > 0
+      ? summary.accountId.trim()
+      : "default";
+  const accountLabel = `${channelId}:${accountId}`;
+  const routeIntegrity = normalizeLowercaseStringOrEmpty(summary.routeIntegrity);
+  const sessionStoreIntegrity = normalizeLowercaseStringOrEmpty(summary.sessionStoreIntegrity);
+  const deliveryTruth = normalizeLowercaseStringOrEmpty(summary.deliveryTruth);
+  const transportTruth = normalizeLowercaseStringOrEmpty(summary.transportTruth);
+  const healthState = normalizeLowercaseStringOrEmpty(summary.healthState);
+  const issues: HealthReason[] = [];
+
+  if (
+    (summary.connected === true || transportTruth === "reachable") &&
+    summary.running === true &&
+    deliveryTruth === "unknown"
+  ) {
+    issues.push({
+      code: "delivery_truth_unknown",
+      label: "delivery truth unknown",
+      detail: `${accountLabel} transport is reachable but delivery truth is unknown`,
+    });
+  }
+  if (routeIntegrity === "contradictory") {
+    issues.push({
+      code: "route_integrity_contradictory",
+      label: "route contradictory",
+      detail: `${accountLabel} route evidence is contradictory`,
+    });
+  } else if (routeIntegrity === "unknown" && summary.running === true) {
+    issues.push({
+      code: "route_integrity_unknown",
+      label: "route integrity unknown",
+      detail: `${accountLabel} route integrity is unknown`,
+    });
+  }
+  if (sessionStoreIntegrity === "mixed-artifacts") {
+    issues.push({
+      code: "session_store_mixed_artifacts",
+      label: "live store mixed with artifacts",
+      detail: `${accountLabel} live session store still contains non-live artifacts`,
+    });
+  }
+  if (
+    healthState &&
+    !["healthy", "ok", "starting", "warming"].includes(healthState) &&
+    !issues.some((issue) => issue.code === "channel_health_degraded")
+  ) {
+    issues.push({
+      code: "channel_health_degraded",
+      label: `health ${healthState}`,
+      detail: `${accountLabel} runtime health is ${healthState}`,
+    });
+  }
+
+  return issues;
+};
+
+const formatOperationalTruthBits = (
+  summary: ChannelAccountHealthSummary,
+  accountTimings: string[],
+): string[] => {
+  const bits: string[] = [];
+  if (accountTimings.length > 0) {
+    bits.push(accountTimings.join(", "));
+  }
+  const transportTruth = normalizeLowercaseStringOrEmpty(summary.transportTruth);
+  const deliveryTruth = normalizeLowercaseStringOrEmpty(summary.deliveryTruth);
+  const routeIntegrity = normalizeLowercaseStringOrEmpty(summary.routeIntegrity);
+  const sessionStoreIntegrity = normalizeLowercaseStringOrEmpty(summary.sessionStoreIntegrity);
+  if (transportTruth) {
+    bits.push(`transport ${transportTruth}`);
+  } else if (typeof summary.connected === "boolean") {
+    bits.push(summary.connected ? "transport reachable" : "transport unreachable");
+  }
+  if (deliveryTruth) {
+    bits.push(`delivery ${deliveryTruth}`);
+  }
+  if (routeIntegrity) {
+    bits.push(`route ${routeIntegrity}`);
+  }
+  if (sessionStoreIntegrity) {
+    bits.push(`store ${sessionStoreIntegrity}`);
+  }
+  const lastInboundAt = typeof summary.lastInboundAt === "number" ? summary.lastInboundAt : null;
+  const lastOutboundAt =
+    typeof summary.lastOutboundAt === "number" ? summary.lastOutboundAt : null;
+  if (lastInboundAt != null) {
+    bits.push(`last inbound ${formatDurationParts(Math.max(0, Date.now() - lastInboundAt))} ago`);
+  }
+  if (lastOutboundAt != null) {
+    bits.push(
+      `last outbound ${formatDurationParts(Math.max(0, Date.now() - lastOutboundAt))} ago`,
+    );
+  }
+  return bits;
+};
+
 const isProbeFailure = (summary: ChannelAccountHealthSummary): boolean => {
   const probe = asNullableRecord(summary.probe);
   if (!probe) {
@@ -345,6 +451,17 @@ export const formatHealthChannelLines = (
             .map((account) => formatAccountProbeTiming(account))
             .filter((value): value is string => Boolean(value))
         : [];
+    const operationalIssues = resolveOperationalHealthIssues(channelId, baseSummary);
+    if (operationalIssues.length > 0) {
+      const issueText = operationalIssues.map((issue) => issue.label).join("; ");
+      const truthBits = formatOperationalTruthBits(baseSummary, accountTimings);
+      lines.push(
+        `${label}: degraded (${[issueText, truthBits.join("; ")]
+          .filter((part) => part && part.length > 0)
+          .join(" · ")})`,
+      );
+      continue;
+    }
     const failedSummary = listSummaries.find((summary) => isProbeFailure(summary));
     if (failedSummary) {
       const failureLine = formatProbeLine(failedSummary.probe, { botUsernames });
@@ -377,6 +494,10 @@ export const formatHealthChannelLines = (
 export async function getHealthSnapshot(params?: {
   timeoutMs?: number;
   probe?: boolean;
+  runtimeSnapshot?: {
+    channels?: Record<string, ChannelAccountSnapshot | undefined>;
+    channelAccounts?: Record<string, Record<string, ChannelAccountSnapshot | undefined> | undefined>;
+  } | null;
 }): Promise<HealthSummary> {
   const timeoutMs = params?.timeoutMs;
   const { loadConfig } = await import("../config/config.js");
@@ -408,7 +529,18 @@ export async function getHealthSnapshot(params?: {
   const start = Date.now();
   const cappedTimeout = timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : Math.max(50, timeoutMs);
   const doProbe = params?.probe !== false;
+  const runtimeSnapshot = params?.runtimeSnapshot ?? null;
+  const resolveRuntimeAccountSnapshot = (
+    channelId: string,
+    accountId: string,
+    defaultAccountId: string,
+  ) => {
+    const accounts = runtimeSnapshot?.channelAccounts?.[channelId];
+    const defaultRuntime = runtimeSnapshot?.channels?.[channelId];
+    return accounts?.[accountId] ?? (accountId === defaultAccountId ? defaultRuntime : undefined);
+  };
   const channels: Record<string, ChannelHealthSummary> = {};
+  const reasons: HealthReason[] = [];
   const channelOrder = listChannelPlugins().map((plugin) => plugin.id);
   const channelLabels: Record<string, string> = {};
 
@@ -445,6 +577,7 @@ export async function getHealthSnapshot(params?: {
       accountIdsToProbe,
     });
     const accountSummaries: Record<string, ChannelAccountHealthSummary> = {};
+    const resolvedAccounts: Record<string, unknown> = {};
 
     for (const accountId of accountIdsToProbe) {
       const { account, enabled, configured, diagnostics } = await resolveHealthAccountContext({
@@ -452,6 +585,7 @@ export async function getHealthSnapshot(params?: {
         cfg,
         accountId,
       });
+      resolvedAccounts[accountId] = account;
       if (diagnostics.length > 0) {
         debugHealth("account.diagnostics", { channel: plugin.id, accountId, diagnostics });
       }
@@ -482,60 +616,61 @@ export async function getHealthSnapshot(params?: {
         debugHealth("probe.bot", { channel: plugin.id, accountId, username: bot.username });
       }
 
-      const snapshot: ChannelAccountSnapshot = {
+      const record = await buildChannelAccountSnapshot({
+        plugin,
+        cfg,
         accountId,
-        enabled,
-        configured,
-      };
-      if (probe !== undefined) {
-        snapshot.probe = probe;
-      }
-      if (lastProbeAt) {
-        snapshot.lastProbeAt = lastProbeAt;
-      }
-
-      const summary = plugin.status?.buildChannelSummary
-        ? await plugin.status.buildChannelSummary({
-            account,
-            cfg,
-            defaultAccountId: accountId,
-            snapshot,
-          })
-        : undefined;
-      const record =
-        summary && typeof summary === "object"
-          ? (summary as ChannelAccountHealthSummary)
-          : ({
-              accountId,
-              configured,
-              probe,
-              lastProbeAt,
-            } satisfies ChannelAccountHealthSummary);
+        runtime: resolveRuntimeAccountSnapshot(plugin.id, accountId, defaultAccountId),
+        probe,
+      });
       if (record.configured === undefined) {
         record.configured = configured;
       }
-      if (record.lastProbeAt === undefined && lastProbeAt) {
+      if (record.enabled === undefined) {
+        record.enabled = enabled;
+      }
+      if (lastProbeAt) {
         record.lastProbeAt = lastProbeAt;
       }
       record.accountId = accountId;
       accountSummaries[accountId] = record;
+      reasons.push(...resolveOperationalHealthIssues(plugin.id, record));
     }
 
+    const fallbackAccountId =
+      preferredAccountId ?? defaultAccountId ?? accountIdsToProbe[0] ?? Object.keys(accountSummaries)[0];
     const defaultSummary =
-      accountSummaries[preferredAccountId] ??
+      accountSummaries[fallbackAccountId] ??
       accountSummaries[defaultAccountId] ??
       accountSummaries[accountIdsToProbe[0] ?? preferredAccountId];
     const fallbackSummary = defaultSummary ?? accountSummaries[Object.keys(accountSummaries)[0]];
     if (fallbackSummary) {
+      const summaryAccountId = fallbackSummary.accountId ?? fallbackAccountId ?? defaultAccountId;
+      const fallbackAccount =
+        resolvedAccounts[summaryAccountId] ?? plugin.config.resolveAccount(cfg, summaryAccountId);
+      const channelSummary = plugin.status?.buildChannelSummary
+        ? await plugin.status.buildChannelSummary({
+            account: fallbackAccount,
+            cfg,
+            defaultAccountId,
+            snapshot: fallbackSummary,
+          })
+        : {
+            configured: fallbackSummary.configured ?? false,
+          };
       channels[plugin.id] = {
-        ...fallbackSummary,
+        ...((channelSummary && typeof channelSummary === "object"
+          ? channelSummary
+          : fallbackSummary) as ChannelHealthSummary),
         accounts: accountSummaries,
       } satisfies ChannelHealthSummary;
     }
   }
 
   const summary: HealthSummary = {
-    ok: true,
+    ok: reasons.length === 0,
+    state: reasons.length > 0 ? "degraded" : "ok",
+    reasons,
     ts: Date.now(),
     durationMs: Date.now() - start,
     channels,
