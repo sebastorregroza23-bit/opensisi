@@ -71,6 +71,36 @@ const formatDurationParts = (ms: number): string => {
   return parts.join(" ");
 };
 
+function normalizeAgentHeartbeatSummary(
+  heartbeat: AgentHealthSummary["heartbeat"],
+): AgentHealthSummary["heartbeat"] {
+  if (typeof heartbeat.everyMs === "number" && heartbeat.everyMs > 0) {
+    return heartbeat;
+  }
+  return {
+    ...heartbeat,
+    enabled: false,
+    every: "disabled",
+    everyMs: null,
+  };
+}
+
+function normalizeHealthSummary(summary: HealthSummary): HealthSummary {
+  const rawAgents = Array.isArray(summary.agents) ? summary.agents : [];
+  const agents = rawAgents.map((agent) => ({
+    ...agent,
+    heartbeat: normalizeAgentHeartbeatSummary(agent.heartbeat),
+  }));
+  const defaultAgent = agents.find((agent) => agent.isDefault) ?? agents[0];
+  return {
+    ...summary,
+    agents,
+    heartbeatSeconds: defaultAgent?.heartbeat.everyMs
+      ? Math.round(defaultAgent.heartbeat.everyMs / 1000)
+      : 0,
+  };
+}
+
 const resolveHeartbeatSummary = (cfg: OpenClawConfig, agentId: string) =>
   resolveHeartbeatSummaryForAgent(cfg, agentId);
 
@@ -389,19 +419,21 @@ export async function healthCommand(
 ) {
   const cfg = opts.config ?? (await readBestEffortHealthConfig());
   // Always query the running gateway; do not open a direct Baileys socket here.
-  const summary = await withProgress(
-    {
-      label: "Checking gateway health…",
-      indeterminate: true,
-      enabled: opts.json !== true,
-    },
-    async () =>
-      await callGateway<HealthSummary>({
-        method: "health",
-        params: opts.verbose ? { probe: true } : undefined,
-        timeoutMs: opts.timeoutMs,
-        config: cfg,
-      }),
+  const summary = normalizeHealthSummary(
+    await withProgress(
+      {
+        label: "Checking gateway health…",
+        indeterminate: true,
+        enabled: opts.json !== true,
+      },
+      async () =>
+        await callGateway<HealthSummary>({
+          method: "health",
+          params: opts.verbose ? { probe: true } : undefined,
+          timeoutMs: opts.timeoutMs,
+          config: cfg,
+        }),
+    ),
   );
   // Gateway reachability defines success; channel issues are reported but not fatal here.
   const fatal = false;

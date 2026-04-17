@@ -239,9 +239,9 @@ function createSessionStatusRows() {
     });
     return { agentId: agent.id, path, count: recent.length, recent };
   });
-  const recent = byAgent.flatMap((entry) => entry.recent);
+  const recent = byAgent.flatMap((entry: (typeof byAgent)[number]) => entry.recent);
   return {
-    paths: byAgent.map((entry) => entry.path),
+    paths: byAgent.map((entry: (typeof byAgent)[number]) => entry.path),
     count: recent.length,
     defaults: {
       model: recent[0]?.model ?? "pi:opus",
