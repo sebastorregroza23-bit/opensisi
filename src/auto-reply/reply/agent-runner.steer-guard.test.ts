@@ -123,7 +123,6 @@ describe("runReplyAgent steer mode message injection", () => {
   function createSteerRun(params: {
     shouldSteer: boolean;
     isActive: boolean;
-    isStreaming?: boolean;
     shouldFollowup?: boolean;
     queueEmbeddedResult?: boolean;
   }) {
@@ -169,7 +168,7 @@ describe("runReplyAgent steer mode message injection", () => {
         shouldSteer: params.shouldSteer,
         shouldFollowup: params.shouldFollowup ?? false,
         isActive: params.isActive,
-        isStreaming: params.isStreaming ?? false,
+        
         typing,
         sessionCtx,
         defaultModel: "anthropic/claude",
