@@ -1125,8 +1125,8 @@ describe("preflightDiscordMessage", () => {
           message,
         }),
         client: createGuildTextClient(channelId),
-        botUserId: undefined,
       }),
+      botUserId: undefined,
       guildEntries: {
         [guildId]: {
           channels: {
