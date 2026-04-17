@@ -113,6 +113,7 @@ Docs: https://docs.openclaw.ai
 - Webchat/security: reject remote-host `file://` URLs in the media embedding path. (#67293) Thanks @pgondhi987.
 - Dreaming/memory-core: use the ingestion day, not the source file day, for daily recall dedupe so repeat sweeps of the same daily note can increment `dailyCount` across days instead of stalling at `1`. (#67091) Thanks @Bartok9.
 - Node-host/tools.exec: let approval binding distinguish known native binaries from mutable shell payload files, while still fail-closing unknown or racy file probes so absolute-path node-host commands like `/usr/bin/whoami` no longer get rejected as unsafe interpreter/runtime commands. (#66731) Thanks @tmimmanuel.
+- Doctor/bundled plugin runtime deps: honor root `pnpm.ignoredBuiltDependencies` when classifying missing mirrored plugin runtime deps, so optional native packages like Discord `@discordjs/opus` no longer trigger a broken `openclaw doctor --fix` repair path when JS fallbacks are available.
 
 ## 2026.4.14
 
