@@ -707,9 +707,9 @@ title: "常见问题"
     是的，通过**多代理路由**。将每个发送者的 WhatsApp **DM**（对等体 `kind: "direct"`，发送者 E.164 如 `+15551234567`）绑定到不同的 `agentId`，这样每个人都有自己的工作区和会话存储。回复仍然来自**同一个 WhatsApp 账户**，DM 访问控制（`channels.whatsapp.dmPolicy` / `channels.whatsapp.allowFrom`）是每个 WhatsApp 账户全局的。请参阅 [多代理路由](/concepts/multi-agent) 和 [WhatsApp](/channels/whatsapp)。
   </Accordion>
 
-  <Accordion title="我可以运行"快速聊天"代理和"编码用 Opus"代理吗？">
-    是的。使用多代理路由：为每个代理提供自己的默认模型，然后将入站路由（提供商账户或特定对等体）绑定到每个代理。示例配置位于 [多代理路由](/concepts/multi-agent)。另请参阅 [模型](/concepts/models) 和 [配置](/gateway/configuration)。
-  </Accordion>
+<Accordion title="我可以运行"快速聊天"代理和"编码用 Opus"代理吗？">
+是的。使用多代理路由：为每个代理提供自己的默认模型，然后将入站路由（提供商账户或特定对等体）绑定到每个代理。示例配置位于 [多代理路由](/concepts/multi-agent)。另请参阅 [模型](/concepts/models) 和 [配置](/gateway/configuration)。
+</Accordion>
 
   <Accordion title="Homebrew 在 Linux 上工作吗？">
     是的。Homebrew 支持 Linux（Linuxbrew）。快速设置：

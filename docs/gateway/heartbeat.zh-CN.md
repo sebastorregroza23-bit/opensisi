@@ -310,12 +310,12 @@ channels:
 
 ### 常见模式
 
-| 目标 | 配置 |
-| --- | --- |
-| 默认行为（静默OK，警报开启） | _(无需配置)_ |
+| 目标                         | 配置                                                                                     |
+| ---------------------------- | ---------------------------------------------------------------------------------------- |
+| 默认行为（静默OK，警报开启） | _(无需配置)_                                                                             |
 | 完全静默（无消息，无指示器） | `channels.defaults.heartbeat: { showOk: false, showAlerts: false, useIndicator: false }` |
-| 仅指示器（无消息） | `channels.defaults.heartbeat: { showOk: false, showAlerts: false, useIndicator: true }` |
-| 仅一个频道的OK | `channels.telegram.heartbeat: { showOk: true }` |
+| 仅指示器（无消息）           | `channels.defaults.heartbeat: { showOk: false, showAlerts: false, useIndicator: true }`  |
+| 仅一个频道的OK               | `channels.telegram.heartbeat: { showOk: true }`                                          |
 
 ## HEARTBEAT.md（可选）
 
@@ -340,7 +340,7 @@ channels:
 
 - 快速扫描：收件箱中有什么紧急的吗？
 - 如果是白天，并且没有其他待处理事项，请进行轻量级签到。
-- 如果任务被阻止，写下_缺少什么_，下次问Peter。
+- 如果任务被阻止，写下*缺少什么*，下次问Peter。
 ```
 
 ### `tasks:`块

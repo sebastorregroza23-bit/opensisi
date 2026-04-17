@@ -38,7 +38,7 @@ openclaw models scan
 - `models set <model-or-alias>`接受`provider/model`或别名。
 - 模型引用通过在**第一个**`/`上分割来解析。如果模型ID包含`/`（OpenRouter风格），请包含提供程序前缀（例如：`openrouter/moonshotai/kimi-k2`）。
 - 如果省略提供程序，OpenClaw首先将输入解析为别名，然后作为该确切模型ID的唯一已配置提供程序匹配，并且仅在那时才回退到已配置的默认提供程序并带有弃用警告。
-如果该提供程序不再暴露已配置的默认模型，OpenClaw回退到第一个已配置的提供程序/模型，而不是暴露过时的已删除提供程序默认值。
+  如果该提供程序不再暴露已配置的默认模型，OpenClaw回退到第一个已配置的提供程序/模型，而不是暴露过时的已删除提供程序默认值。
 - `models status`可能在身份验证输出中为非秘密占位符显示`marker(<value>)`（例如`OPENAI_API_KEY`、`secretref-managed`、`minimax-oauth`、`oauth:chutes`、`ollama-local`），而不是将它们屏蔽为秘密。
 
 ### `models status`
