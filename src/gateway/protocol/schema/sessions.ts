@@ -168,6 +168,55 @@ export const SessionsPatchParamsSchema = Type.Object(
     groupActivation: Type.Optional(
       Type.Union([Type.Literal("mention"), Type.Literal("always"), Type.Null()]),
     ),
+    /**
+     * PR-8: toggle plan mode on/off for this session.
+     *
+     * - `"plan"` arms the runtime mutation gate — write/edit/exec/etc.
+     *   are blocked until the user approves a plan via the approval
+     *   flow (or the user toggles back to `"normal"`).
+     * - `"normal"` clears any pending plan-mode state and unblocks
+     *   mutations.
+     * - `null` is treated as `"normal"` (consistent with sibling fields'
+     *   null-semantics for clearing state).
+     *
+     * Only the literal mode value is exposed on the wire; the full
+     * `PlanModeSessionState` object (approvalId, rejectionCount, etc.)
+     * is internal to the server and persisted on `SessionEntry.planMode`.
+     */
+    planMode: Type.Optional(
+      Type.Union([Type.Literal("plan"), Type.Literal("normal"), Type.Null()]),
+    ),
+    /**
+     * PR-8 follow-up: resolve a pending plan approval emitted by
+     * `exit_plan_mode`. The action transitions
+     * `SessionEntry.planMode.approval` via `resolvePlanApproval` from
+     * the plan-mode lib (#67538):
+     *
+     * - `"approve"` / `"edit"` → mode flips to `"normal"`, mutations unlock.
+     * - `"reject"` → mode stays `"plan"`, rejectionCount++, optional
+     *   `feedback` is persisted for the agent's next-turn injection.
+     *
+     * `approvalId` is the version token the runtime emitted with the
+     * approval event; the server uses it to ignore stale clicks (e.g.
+     * the user clicking Approve on a plan that was already rejected on
+     * another surface). When omitted, the server still applies the
+     * action — surfaces that don't carry the version token (CLI prompts,
+     * legacy channels) get best-effort behavior.
+     */
+    planApproval: Type.Optional(
+      Type.Object(
+        {
+          action: Type.Union([
+            Type.Literal("approve"),
+            Type.Literal("reject"),
+            Type.Literal("edit"),
+          ]),
+          feedback: Type.Optional(NonEmptyString),
+          approvalId: Type.Optional(NonEmptyString),
+        },
+        { additionalProperties: false },
+      ),
+    ),
   },
   { additionalProperties: false },
 );
