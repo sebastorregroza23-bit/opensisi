@@ -189,7 +189,8 @@ export function resolveIncompleteTurnPayloadText(params: {
     !incompleteTerminalAssistant &&
     !reasoningOnlyAssistant &&
     !emptyResponseAssistant &&
-    stopReason !== "error"
+    stopReason !== "error" &&
+    stopReason !== "stop"
   ) {
     return null;
   }
@@ -261,6 +262,9 @@ function isEmptyResponseAssistantTurn(params: {
     return true;
   }
   if (assistant.stopReason === "error") {
+    return false;
+  }
+  if (assistant.stopReason === "stop") {
     return false;
   }
   if (
