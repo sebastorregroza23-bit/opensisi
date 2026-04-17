@@ -2294,6 +2294,87 @@ export function renderApp(state: AppViewState) {
               allowExternalEmbedUrls: state.allowExternalEmbedUrls,
               assistantAttachmentAuthToken: resolveAssistantAttachmentAuthToken(state),
               basePath: state.basePath ?? "",
+              onSetMode: (mode) => {
+                // PR-8 / #67721: translate the chip selection into the
+                // appropriate sessions.patch call. Plan mode is its own
+                // dimension and does NOT touch execSecurity/execAsk; the
+                // permission modes (Ask/Accept/Bypass) toggle execSecurity
+                // + execAsk while leaving plan-mode state untouched. If
+                // the user picks anything-but-plan while a plan-mode
+                // session is active, also clear plan mode so the chip
+                // labels match the actual runtime state.
+                if (!state.client || !state.connected) {
+                  return;
+                }
+                const sessionKey = state.sessionKey;
+                const planAction: "plan" | "normal" | null =
+                  mode.planMode === "plan" ? "plan" : "normal";
+                const patch: Record<string, unknown> = { key: sessionKey };
+                if (mode.planMode === "plan") {
+                  patch.planMode = "plan";
+                } else {
+                  // Clear any active plan mode so the chip + backend agree.
+                  patch.planMode = "normal";
+                  // For the "Default" mode entry (execSecurity +
+                  // execAsk both undefined) send `null` to DELETE the
+                  // session override so the runtime falls back to
+                  // config defaults. Explicit null is the patch
+                  // contract's "clear" signal. Without this, Default
+                  // would no-op (the patch handler skips undefined
+                  // keys) and the chip would immediately flip back to
+                  // whatever the prior override was.
+                  patch.execSecurity = mode.execSecurity ?? null;
+                  patch.execAsk = mode.execAsk ?? null;
+                }
+                void state.client.request("sessions.patch", patch).then(
+                  () => {
+                    state.lastError = null;
+                  },
+                  (err: unknown) => {
+                    state.lastError =
+                      planAction === "plan"
+                        ? `Failed to enter plan mode: ${String(err)}`
+                        : `Failed to set mode: ${String(err)}`;
+                  },
+                );
+              },
+              // PR-8 follow-up: inline plan approval card lives above
+              // the chat input. Replaces the modal overlay so the rest
+              // of the UI stays interactive while a plan is pending.
+              planApprovalRequest: state.planApprovalRequest,
+              planApprovalBusy: state.planApprovalBusy,
+              planApprovalError: state.planApprovalError,
+              planApprovalReviseOpen: state.planApprovalReviseOpen,
+              planApprovalReviseDraft: state.planApprovalReviseDraft,
+              onPlanApprovalDecision: (decision, feedback) =>
+                state.handlePlanApprovalDecision(decision, feedback),
+              onPlanApprovalReviseOpen: () => state.handlePlanApprovalReviseOpen(),
+              onPlanApprovalReviseCancel: () => state.handlePlanApprovalReviseCancel(),
+              onPlanApprovalReviseDraftChange: (text) =>
+                state.handlePlanApprovalReviseDraftChange(text),
+              onOpenPlanInSidebar: (request) => {
+                // Render the proposed plan as a markdown document and
+                // hand it to the existing markdown-sidebar viewer (same
+                // surface tool-output details use).
+                const stepLines = request.plan
+                  .map((step, i) => {
+                    const marker =
+                      step.status === "completed"
+                        ? "[x]"
+                        : step.status === "cancelled"
+                          ? "[ ] ~~"
+                          : "[ ]";
+                    const close = step.status === "cancelled" ? "~~" : "";
+                    const label =
+                      step.status === "in_progress" && step.activeForm
+                        ? step.activeForm
+                        : step.step;
+                    return `${i + 1}. ${marker} ${label}${close}`;
+                  })
+                  .join("\n");
+                const md = `# ${request.summary || "Proposed plan"}\n\n${stepLines}\n`;
+                state.handleOpenSidebar({ kind: "markdown", content: md });
+              },
             })
           : nothing}
         ${renderConfigTabForActiveTab()}

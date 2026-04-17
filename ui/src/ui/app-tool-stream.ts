@@ -447,6 +447,150 @@ function handleLifecycleFallbackEvent(host: CompactionHost, payload: AgentEventP
   }, FALLBACK_TOAST_DURATION_MS);
 }
 
+/**
+ * PR-8 / #67721: plan approval request emitted from the runtime when
+ * the agent calls `exit_plan_mode`. Stored on the host so the chat
+ * view can render an Approve/Reject/Edit overlay tied to the active
+ * session.
+ */
+export type PlanApprovalRequest = {
+  approvalId: string;
+  sessionKey: string;
+  toolCallId?: string;
+  title: string;
+  summary?: string;
+  plan: Array<{ step: string; status: string; activeForm?: string }>;
+  receivedAt: number;
+};
+
+type PlanApprovalHost = ToolStreamHost & {
+  planApprovalRequest: PlanApprovalRequest | null;
+  /**
+   * Optional auto-open hook — when the runtime emits a fresh plan
+   * approval, also pop the full plan into the right sidebar so the
+   * user doesn't have to click "Open plan" first.
+   */
+  openPlanInSidebar?: (request: PlanApprovalRequest) => void;
+  /**
+   * Optional live-plan hook — fires every time the agent calls
+   * update_plan. The host re-renders the sidebar content with the
+   * current plan state so the user always sees the latest checklist
+   * (boxes ticking off as the agent steps through after approval).
+   */
+  refreshLivePlanSidebar?: (plan: PlanApprovalRequest["plan"], summary?: string) => void;
+};
+
+/**
+ * Detect update_plan tool calls in the live tool-event stream and
+ * emit the parsed plan steps. We listen on the start phase (when
+ * args are present) since that's when the plan payload is freshest.
+ */
+function maybeForwardLivePlanUpdate(host: PlanApprovalHost, payload: AgentEventPayload): void {
+  const data = payload.data ?? {};
+  if (data.name !== "update_plan") {
+    return;
+  }
+  if (data.phase !== "start" && data.phase !== "result") {
+    return;
+  }
+  const args = (data.args ?? data.params) as Record<string, unknown> | undefined;
+  if (!args || typeof args !== "object") {
+    return;
+  }
+  const rawPlan = (args as { plan?: unknown }).plan;
+  if (!Array.isArray(rawPlan) || rawPlan.length === 0) {
+    return;
+  }
+  const plan: PlanApprovalRequest["plan"] = [];
+  for (const entry of rawPlan) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const step = (entry as Record<string, unknown>).step;
+    const status = (entry as Record<string, unknown>).status;
+    const activeForm = (entry as Record<string, unknown>).activeForm;
+    if (typeof step !== "string" || typeof status !== "string") {
+      continue;
+    }
+    plan.push({
+      step,
+      status,
+      ...(typeof activeForm === "string" && activeForm.trim() ? { activeForm } : {}),
+    });
+  }
+  if (plan.length === 0) {
+    return;
+  }
+  try {
+    host.refreshLivePlanSidebar?.(plan, undefined);
+  } catch {
+    // ignore — sidebar refresh is best-effort
+  }
+}
+
+function handlePlanApprovalEvent(host: PlanApprovalHost, payload: AgentEventPayload): void {
+  const data = payload.data ?? {};
+  if (data.kind !== "plugin" || data.phase !== "requested") {
+    return;
+  }
+  const sessionKey = typeof payload.sessionKey === "string" ? payload.sessionKey : undefined;
+  if (!sessionKey || sessionKey !== host.sessionKey) {
+    return;
+  }
+  const rawPlan = data.plan;
+  if (!Array.isArray(rawPlan) || rawPlan.length === 0) {
+    return;
+  }
+  const plan: PlanApprovalRequest["plan"] = [];
+  for (const entry of rawPlan) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const step = (entry as Record<string, unknown>).step;
+    const status = (entry as Record<string, unknown>).status;
+    const activeForm = (entry as Record<string, unknown>).activeForm;
+    if (typeof step !== "string" || typeof status !== "string") {
+      continue;
+    }
+    plan.push({
+      step,
+      status,
+      ...(typeof activeForm === "string" && activeForm.trim() ? { activeForm } : {}),
+    });
+  }
+  if (plan.length === 0) {
+    return;
+  }
+  const approvalId =
+    typeof data.approvalId === "string" && data.approvalId.trim() ? data.approvalId : "";
+  if (!approvalId) {
+    return;
+  }
+  const title = typeof data.title === "string" && data.title.trim() ? data.title : "Plan approval";
+  const summary =
+    typeof data.summary === "string" && data.summary.trim() ? data.summary : undefined;
+  const toolCallId =
+    typeof data.toolCallId === "string" && data.toolCallId.trim() ? data.toolCallId : undefined;
+  const next: PlanApprovalRequest = {
+    approvalId,
+    sessionKey,
+    title,
+    plan,
+    receivedAt: Date.now(),
+    ...(summary ? { summary } : {}),
+    ...(toolCallId ? { toolCallId } : {}),
+  };
+  host.planApprovalRequest = next;
+  // Auto-open the full plan in the right sidebar so the user can read
+  // it without clicking "Open plan" first. The card itself surfaces
+  // Accept/Edit/Reject; the sidebar shows the full markdown.
+  try {
+    host.openPlanInSidebar?.(next);
+  } catch {
+    // ignore — sidebar open is a best-effort affordance
+  }
+}
+
 export function handleAgentEvent(host: ToolStreamHost, payload?: AgentEventPayload) {
   if (!payload) {
     return;
@@ -469,6 +613,11 @@ export function handleAgentEvent(host: ToolStreamHost, payload?: AgentEventPaylo
     return;
   }
 
+  if (payload.stream === "approval") {
+    handlePlanApprovalEvent(host as PlanApprovalHost, payload);
+    return;
+  }
+
   if (payload.stream !== "tool") {
     return;
   }
@@ -480,6 +629,12 @@ export function handleAgentEvent(host: ToolStreamHost, payload?: AgentEventPaylo
   if (sessionKey && sessionKey !== host.sessionKey) {
     return;
   }
+
+  // PR-8 follow-up: forward live update_plan calls to the sidebar
+  // refresh hook so the user always sees the current plan state
+  // (boxes ticking off as the agent steps through after approval).
+  // Runs alongside the normal tool-stream path; doesn't replace it.
+  maybeForwardLivePlanUpdate(host as PlanApprovalHost, payload);
 
   const data = payload.data ?? {};
   const toolCallId = typeof data.toolCallId === "string" ? data.toolCallId : "";

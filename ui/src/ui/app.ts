@@ -129,6 +129,77 @@ function resolveOnboardingMode(): boolean {
   return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on";
 }
 
+/**
+ * Build the synthetic user-turn message sent to the agent after the
+ * user resolves a plan-approval card. The agent sees this as a normal
+ * user message with a structured tag at the top so it knows the plan
+ * lifecycle outcome.
+ *
+ * - approve: agent should execute the plan as-proposed.
+ * - edit: agent has license to make minor edits during execution.
+ * - reject: agent stays in plan mode and revises (the runtime keeps
+ *   planMode armed; rejection feedback is in the message body).
+ */
+function buildPlanDecisionUserMessage(
+  decision: "approve" | "reject" | "edit",
+  summary: string | null,
+  feedback: string | null,
+): string {
+  const trimmedSummary = summary?.trim();
+  const summaryClause = trimmedSummary ? ` (${trimmedSummary})` : "";
+  switch (decision) {
+    case "approve":
+      return [
+        `[PLAN_DECISION] decision: approved${summaryClause}`,
+        "",
+        "The plan you proposed via exit_plan_mode is approved. Plan mode is OFF and mutating tools (write, edit, exec, bash, apply_patch) are unlocked.",
+        "",
+        "Begin executing now and continue through EVERY step in the plan without stopping for status updates between steps. Use update_plan to mark each step in_progress / completed as you go — that's the user-visible progress signal, not chat-text checkpoints.",
+        "",
+        "Only stop when ONE of these is true:",
+        "- the plan is complete (all steps marked completed or cancelled)",
+        "- you hit a real blocker that genuinely requires user input to proceed",
+        "- you would take a destructive/irreversible action (rm -rf, force-push, irreversible API call, money movement) — those still require explicit user confirmation",
+        "",
+        "Do NOT pause to summarize after step 1, 2, or any individual step. Do NOT respond with a 'progress so far' message between tool calls. The user can see your tool calls live.",
+      ].join("\n");
+    case "edit":
+      return [
+        `[PLAN_DECISION] decision: approved-with-edits${summaryClause}`,
+        "",
+        "The plan is approved with this gate for in-flight deviation:",
+        "- you MAY make minor edits during execution if you are >95% confident in the change",
+        "- if a deviation requires <95% confidence, use read-only tools / spawn a focused subagent to research and validate the new path until you reach 95% confidence",
+        "- when you do deviate, call update_plan to record the new step before executing it",
+        "",
+        "Plan mode is OFF and mutating tools are unlocked. Begin executing now and continue through EVERY step without stopping for status updates between steps. Use update_plan to mark progress — that's the user-visible signal.",
+        "",
+        "Only stop when ONE of these is true:",
+        "- the plan is complete",
+        "- a real blocker requires user input",
+        "- you would take a destructive/irreversible action (rm -rf, force-push, irreversible API call, money movement)",
+        "",
+        "Do NOT pause to summarize after step 1, 2, or any individual step. Do NOT respond with a 'progress so far' message between tool calls.",
+      ].join("\n");
+    case "reject":
+      return [
+        `[PLAN_DECISION] decision: rejected${summaryClause}`,
+        "",
+        feedback?.trim()
+          ? `The user wants you to revise. Their feedback:\n\n${feedback.trim()}`
+          : "The user rejected the plan without specific feedback — revise based on the most likely gap (more detail, different approach, smaller scope, etc.) or ask one targeted clarifying question if you genuinely can't infer.",
+        "",
+        "You are STILL in plan mode. Your next response MUST include an `exit_plan_mode` tool call with the revised plan steps. Do NOT just acknowledge with chat text — call the tool. Do NOT stop after a one-line 'Revising' message — that wastes a turn. The user is waiting on the revised approval card.",
+      ].join("\n");
+    default: {
+      const _exhaustive: never = decision;
+      // _exhaustive is `never` — TS catches new variants at compile
+      // time. Fallback string only fires if someone bypasses typing.
+      return `[PLAN_DECISION] decision: ${String(_exhaustive)}`;
+    }
+  }
+}
+
 @customElement("openclaw-app")
 export class OpenClawApp extends LitElement {
   private i18nController = new I18nController(this);
@@ -214,6 +285,16 @@ export class OpenClawApp extends LitElement {
   @state() execApprovalQueue: ExecApprovalRequest[] = [];
   @state() execApprovalBusy = false;
   @state() execApprovalError: string | null = null;
+  // PR-8 / #67721: plan approval card state — populated by handleAgentEvent
+  // when the runtime emits an `approval` stream event with kind:"plugin"
+  // and a plan payload.
+  @state() planApprovalRequest: import("./app-tool-stream.ts").PlanApprovalRequest | null = null;
+  @state() planApprovalBusy = false;
+  @state() planApprovalError: string | null = null;
+  // Inline-revise textarea state (no popup). Open + draft live on the
+  // host so the textarea survives chat re-renders.
+  @state() planApprovalReviseOpen = false;
+  @state() planApprovalReviseDraft = "";
   @state() pendingGatewayUrl: string | null = null;
   pendingGatewayToken: string | null = null;
 
@@ -763,6 +844,105 @@ export class OpenClawApp extends LitElement {
     }
   }
 
+  /**
+   * PR-8 / #67721: resolve a pending plan-approval card.
+   *
+   * Flow:
+   *   1. Snapshot the active request + clear UI state OPTIMISTICALLY so
+   *      the card disappears immediately. Avoids the stale-card-double-click
+   *      scenario where users click Accept twice and the second click
+   *      hits "planApproval requires an active plan-mode session".
+   *   2. POST sessions.patch { planApproval } so the server transitions
+   *      SessionEntry.planMode via resolvePlanApproval (#67538).
+   *   3. On success, send a follow-up message to the agent so it
+   *      auto-continues without the user having to type "go". This is
+   *      the [APPROVED_PLAN] / [PLAN_DECISION] context injection
+   *      from the original PR-8 design, delivered via sessions.send
+   *      (which the chat surface already uses for user messages).
+   *   4. On failure, restore the card so the user can retry.
+   */
+  async handlePlanApprovalDecision(
+    decision: "approve" | "reject" | "edit",
+    feedback?: string,
+  ): Promise<void> {
+    const active = this.planApprovalRequest;
+    if (!active || !this.client || this.planApprovalBusy) {
+      return;
+    }
+    this.planApprovalBusy = true;
+    this.planApprovalError = null;
+    // Optimistic dismissal — clear card BEFORE the round-trip so a
+    // second click can't fire while the first is in-flight.
+    const snapshotRequest = active;
+    const snapshotReviseDraft = this.planApprovalReviseDraft;
+    this.planApprovalRequest = null;
+    this.planApprovalReviseOpen = false;
+    this.planApprovalReviseDraft = "";
+    try {
+      const params: Record<string, unknown> = {
+        key: active.sessionKey,
+        planApproval: {
+          action: decision,
+          ...(active.approvalId ? { approvalId: active.approvalId } : {}),
+          ...(feedback && feedback.trim() ? { feedback: feedback.trim() } : {}),
+        },
+        // After approve/edit, also CLEAR session-level permission
+        // overrides so the chip falls back to "Default permissions"
+        // (whatever's in agents.defaults / per-agent config). User
+        // feedback: post-plan-mode shouldn't lock into Ask just
+        // because Ask was active before. Reject leaves overrides
+        // alone (still in plan mode, no permission change needed).
+        ...(decision === "approve" || decision === "edit"
+          ? { execSecurity: null, execAsk: null }
+          : {}),
+      };
+      await this.client.request("sessions.patch", params);
+      // Send a synthetic "decision" message so the agent gets a user
+      // turn to react to. Without this the agent sits idle waiting
+      // for input even though the runtime has flipped mode → normal.
+      // We use handleSendChat (the same path the user types into) so
+      // the message appears in chat history and triggers a normal
+      // agent run with the same session key.
+      const decisionMessage = buildPlanDecisionUserMessage(
+        decision,
+        active.summary ?? null,
+        feedback ?? null,
+      );
+      // Fire-and-forget; the agent run is its own lifecycle and
+      // shouldn't block the approval flow's success state.
+      void handleSendChatInternal(this, decisionMessage).catch((err: unknown) => {
+        this.lastError = `Plan accepted but failed to notify agent: ${String(err)}`;
+      });
+    } catch (err) {
+      // Restore card so the user can retry.
+      this.planApprovalRequest = snapshotRequest;
+      this.planApprovalReviseDraft = snapshotReviseDraft;
+      this.planApprovalError = `Plan approval failed: ${String(err)}`;
+    } finally {
+      this.planApprovalBusy = false;
+    }
+  }
+
+  /** Open the inline revise textarea (no popup). */
+  handlePlanApprovalReviseOpen(): void {
+    if (!this.planApprovalRequest) {
+      return;
+    }
+    this.planApprovalReviseOpen = true;
+    this.planApprovalError = null;
+  }
+
+  /** Cancel the inline revise textarea WITHOUT submitting. */
+  handlePlanApprovalReviseCancel(): void {
+    this.planApprovalReviseOpen = false;
+    this.planApprovalReviseDraft = "";
+    this.planApprovalError = null;
+  }
+
+  handlePlanApprovalReviseDraftChange(text: string): void {
+    this.planApprovalReviseDraft = text;
+  }
+
   handleGatewayUrlConfirm() {
     const nextGatewayUrl = this.pendingGatewayUrl;
     if (!nextGatewayUrl) {
@@ -790,9 +970,86 @@ export class OpenClawApp extends LitElement {
       window.clearTimeout(this.sidebarCloseTimer);
       this.sidebarCloseTimer = null;
     }
+    // Capture the chat thread's scroll position before opening the
+    // sidebar — the layout reflow on .chat-main flex change otherwise
+    // resets the chat container scroll to top, yanking the user away
+    // from where they were reading. Restore on the next animation
+    // frame after Lit re-renders.
+    const threadEl = this.renderRoot?.querySelector?.(".chat-thread");
+    const savedScrollTop = threadEl instanceof HTMLElement ? threadEl.scrollTop : null;
+    const wasNearBottom =
+      threadEl instanceof HTMLElement
+        ? threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight < 60
+        : false;
     this.sidebarContent = content;
     this.sidebarError = null;
     this.sidebarOpen = true;
+    if (savedScrollTop !== null) {
+      // Defer to after the layout reflow completes.
+      requestAnimationFrame(() => {
+        const after = this.renderRoot?.querySelector?.(".chat-thread");
+        if (!(after instanceof HTMLElement)) {
+          return;
+        }
+        if (wasNearBottom) {
+          // Sticky bottom — pin to the new bottom after reflow.
+          after.scrollTop = after.scrollHeight;
+        } else {
+          after.scrollTop = savedScrollTop;
+        }
+      });
+    }
+  }
+
+  /**
+   * PR-8 follow-up: live update_plan refresh — every time the agent
+   * calls update_plan during execution, re-render the sidebar
+   * markdown so the user sees the latest checklist (boxes ticking off
+   * as the agent steps through). No-op if the sidebar isn't currently
+   * open with markdown content (don't yank focus from a different
+   * view the user is on).
+   */
+  refreshLivePlanSidebar(
+    plan: import("./app-tool-stream.ts").PlanApprovalRequest["plan"],
+    summary?: string,
+  ): void {
+    if (!this.sidebarOpen || this.sidebarContent?.kind !== "markdown") {
+      return;
+    }
+    const stepLines = plan
+      .map((step, i) => {
+        const marker =
+          step.status === "completed" ? "[x]" : step.status === "cancelled" ? "[ ] ~~" : "[ ]";
+        const close = step.status === "cancelled" ? "~~" : "";
+        const label =
+          step.status === "in_progress" && step.activeForm ? step.activeForm : step.step;
+        return `${i + 1}. ${marker} ${label}${close}`;
+      })
+      .join("\n");
+    const md = `# ${summary || "Active plan"}\n\n${stepLines}\n`;
+    this.sidebarContent = { kind: "markdown", content: md };
+  }
+
+  /**
+   * PR-8 follow-up: render the proposed plan as markdown and open it
+   * in the right sidebar (read-only viewer, same path tool-output
+   * details use). Called both from the inline card's "Open plan"
+   * button AND auto-fired by handlePlanApprovalEvent when a fresh
+   * approval arrives so the user sees the full plan immediately.
+   */
+  openPlanInSidebar(request: import("./app-tool-stream.ts").PlanApprovalRequest): void {
+    const stepLines = request.plan
+      .map((step, i) => {
+        const marker =
+          step.status === "completed" ? "[x]" : step.status === "cancelled" ? "[ ] ~~" : "[ ]";
+        const close = step.status === "cancelled" ? "~~" : "";
+        const label =
+          step.status === "in_progress" && step.activeForm ? step.activeForm : step.step;
+        return `${i + 1}. ${marker} ${label}${close}`;
+      })
+      .join("\n");
+    const md = `# ${request.summary || "Proposed plan"}\n\n${stepLines}\n`;
+    this.handleOpenSidebar({ kind: "markdown", content: md });
   }
 
   handleCloseSidebar() {
