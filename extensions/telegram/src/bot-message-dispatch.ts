@@ -14,7 +14,7 @@ import type {
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import { clearHistoryEntriesIfEnabled } from "openclaw/plugin-sdk/reply-history";
 import { resolveSendableOutboundReplyParts } from "openclaw/plugin-sdk/reply-payload";
-import type { ReplyPayload } from "openclaw/plugin-sdk/reply-runtime";
+import { isAbortRequestText, type ReplyPayload } from "openclaw/plugin-sdk/reply-runtime";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
 import { danger, logVerbose } from "openclaw/plugin-sdk/runtime-env";
 import { defaultTelegramBotDeps, type TelegramBotDeps } from "./bot-deps.js";
@@ -129,6 +129,74 @@ type DispatchTelegramMessageParams = {
 
 type TelegramReasoningLevel = "off" | "on" | "stream";
 
+type TelegramAbortFenceState = {
+  generation: number;
+  activeDispatches: number;
+};
+
+// Telegram routes abort requests through a separate control lane, so a newer
+// abort can overlap an older answer dispatch for the same session. Keep a
+// per-session generation fence so stale preview/finalization work from the
+// older dispatch becomes a no-op once the abort supersedes it.
+const telegramAbortFenceByKey = new Map<string, TelegramAbortFenceState>();
+
+function normalizeTelegramFenceKey(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function resolveTelegramAbortFenceKey(params: {
+  ctxPayload: { SessionKey?: string; CommandTargetSessionKey?: string };
+  chatId: number | string;
+  threadSpec: { id?: number | string | null; scope?: string };
+}): string {
+  return (
+    normalizeTelegramFenceKey(params.ctxPayload.CommandTargetSessionKey) ??
+    normalizeTelegramFenceKey(params.ctxPayload.SessionKey) ??
+    `telegram:${String(params.chatId)}:${params.threadSpec.scope ?? "default"}:${params.threadSpec.id ?? "root"}`
+  );
+}
+
+function beginTelegramAbortFence(params: { key: string; supersede: boolean }): number {
+  const existing = telegramAbortFenceByKey.get(params.key);
+  const state: TelegramAbortFenceState = existing ?? {
+    generation: 0,
+    activeDispatches: 0,
+  };
+  if (params.supersede) {
+    state.generation += 1;
+  }
+  state.activeDispatches += 1;
+  telegramAbortFenceByKey.set(params.key, state);
+  return state.generation;
+}
+
+function isTelegramAbortFenceSuperseded(params: { key: string; generation: number }): boolean {
+  return (telegramAbortFenceByKey.get(params.key)?.generation ?? 0) !== params.generation;
+}
+
+function endTelegramAbortFence(key: string): void {
+  const state = telegramAbortFenceByKey.get(key);
+  if (!state) {
+    return;
+  }
+  state.activeDispatches -= 1;
+  if (state.activeDispatches <= 0) {
+    telegramAbortFenceByKey.delete(key);
+  }
+}
+
+export function getTelegramAbortFenceSizeForTests(): number {
+  return telegramAbortFenceByKey.size;
+}
+
+export function resetTelegramAbortFenceForTests(): void {
+  telegramAbortFenceByKey.clear();
+}
+
 function resolveTelegramReasoningLevel(params: {
   cfg: OpenClawConfig;
   sessionKey?: string;
@@ -187,7 +255,26 @@ export const dispatchTelegramMessage = async ({
     removeAckAfterReply,
     statusReactionController,
   } = context;
-
+  const dispatchFenceKey = resolveTelegramAbortFenceKey({
+    ctxPayload,
+    chatId,
+    threadSpec,
+  });
+  let abortFenceGeneration: number | undefined;
+  let dispatchWasSuperseded = false;
+  const isDispatchSuperseded = () =>
+    abortFenceGeneration !== undefined &&
+    isTelegramAbortFenceSuperseded({
+      key: dispatchFenceKey,
+      generation: abortFenceGeneration,
+    });
+  const releaseAbortFence = () => {
+    if (abortFenceGeneration === undefined) {
+      return;
+    }
+    endTelegramAbortFence(dispatchFenceKey);
+    abortFenceGeneration = undefined;
+  };
   const draftMaxChars = Math.min(textLimit, 4096);
   const tableMode = resolveMarkdownTableMode({
     cfg,
@@ -286,7 +373,12 @@ export const dispatchTelegramMessage = async ({
   let draftLaneEventQueue = Promise.resolve();
   const reasoningStepState = createTelegramReasoningStepState();
   const enqueueDraftLaneEvent = (task: () => Promise<void>): Promise<void> => {
-    const next = draftLaneEventQueue.then(task);
+    const next = draftLaneEventQueue.then(async () => {
+      if (isDispatchSuperseded()) {
+        return;
+      }
+      await task();
+    });
     draftLaneEventQueue = next.catch((err) => {
       logVerbose(`telegram: draft lane callback failed: ${String(err)}`);
     });
@@ -405,54 +497,66 @@ export const dispatchTelegramMessage = async ({
 
   const chunkMode = resolveChunkMode(cfg, "telegram", route.accountId);
 
+  abortFenceGeneration = beginTelegramAbortFence({
+    key: dispatchFenceKey,
+    supersede: isAbortRequestText(
+      ctxPayload.CommandBody ?? ctxPayload.RawBody ?? ctxPayload.Body ?? "",
+    ),
+  });
+
   // Handle uncached stickers: get a dedicated vision description before dispatch
   // This ensures we cache a raw description rather than a conversational response
   const sticker = ctxPayload.Sticker;
   if (sticker?.fileId && sticker.fileUniqueId && ctxPayload.MediaPath) {
-    const agentDir = resolveAgentDir(cfg, route.agentId);
-    const stickerSupportsVision = await resolveStickerVisionSupport(cfg, route.agentId);
-    let description = sticker.cachedDescription ?? null;
-    if (!description) {
-      description = await describeStickerImage({
-        imagePath: ctxPayload.MediaPath,
-        cfg,
-        agentDir,
-        agentId: route.agentId,
-      });
-    }
-    if (description) {
-      // Format the description with sticker context
-      const stickerContext = [sticker.emoji, sticker.setName ? `from "${sticker.setName}"` : null]
-        .filter(Boolean)
-        .join(" ");
-      const formattedDesc = `[Sticker${stickerContext ? ` ${stickerContext}` : ""}] ${description}`;
-
-      sticker.cachedDescription = description;
-      if (!stickerSupportsVision) {
-        // Update context to use description instead of image
-        ctxPayload.Body = formattedDesc;
-        ctxPayload.BodyForAgent = formattedDesc;
-        // Drop only the sticker attachment; keep replied media context if present.
-        pruneStickerMediaFromContext(ctxPayload, {
-          stickerMediaIncluded: ctxPayload.StickerMediaIncluded,
+    try {
+      const agentDir = resolveAgentDir(cfg, route.agentId);
+      const stickerSupportsVision = await resolveStickerVisionSupport(cfg, route.agentId);
+      let description = sticker.cachedDescription ?? null;
+      if (!description) {
+        description = await describeStickerImage({
+          imagePath: ctxPayload.MediaPath,
+          cfg,
+          agentDir,
+          agentId: route.agentId,
         });
       }
+      if (description) {
+        // Format the description with sticker context
+        const stickerContext = [sticker.emoji, sticker.setName ? `from "${sticker.setName}"` : null]
+          .filter(Boolean)
+          .join(" ");
+        const formattedDesc = `[Sticker${stickerContext ? ` ${stickerContext}` : ""}] ${description}`;
 
-      // Cache the description for future encounters
-      if (sticker.fileId) {
-        cacheSticker({
-          fileId: sticker.fileId,
-          fileUniqueId: sticker.fileUniqueId,
-          emoji: sticker.emoji,
-          setName: sticker.setName,
-          description,
-          cachedAt: new Date().toISOString(),
-          receivedFrom: ctxPayload.From,
-        });
-        logVerbose(`telegram: cached sticker description for ${sticker.fileUniqueId}`);
-      } else {
-        logVerbose(`telegram: skipped sticker cache (missing fileId)`);
+        sticker.cachedDescription = description;
+        if (!stickerSupportsVision) {
+          // Update context to use description instead of image
+          ctxPayload.Body = formattedDesc;
+          ctxPayload.BodyForAgent = formattedDesc;
+          // Drop only the sticker attachment; keep replied media context if present.
+          pruneStickerMediaFromContext(ctxPayload, {
+            stickerMediaIncluded: ctxPayload.StickerMediaIncluded,
+          });
+        }
+
+        // Cache the description for future encounters
+        if (sticker.fileId) {
+          cacheSticker({
+            fileId: sticker.fileId,
+            fileUniqueId: sticker.fileUniqueId,
+            emoji: sticker.emoji,
+            setName: sticker.setName,
+            description,
+            cachedAt: new Date().toISOString(),
+            receivedFrom: ctxPayload.From,
+          });
+          logVerbose(`telegram: cached sticker description for ${sticker.fileUniqueId}`);
+        } else {
+          logVerbose(`telegram: skipped sticker cache (missing fileId)`);
+        }
       }
+    } catch (err) {
+      releaseAbortFence();
+      throw err;
     }
   }
 
@@ -463,7 +567,11 @@ export const dispatchTelegramMessage = async ({
   const deliveryState = createLaneDeliveryStateTracker();
   const clearGroupHistory = () => {
     if (isGroup && historyKey) {
-      clearHistoryEntriesIfEnabled({ historyMap: groupHistories, historyKey, limit: historyLimit });
+      clearHistoryEntriesIfEnabled({
+        historyMap: groupHistories,
+        historyKey,
+        limit: historyLimit,
+      });
     }
   };
   const deliveryBaseOptions = {
@@ -492,6 +600,9 @@ export const dispatchTelegramMessage = async ({
     return { ...payload, text };
   };
   const sendPayload = async (payload: ReplyPayload) => {
+    if (isDispatchSuperseded()) {
+      return false;
+    }
     const result = await (telegramDeps.deliverReplies ?? deliverReplies)({
       ...deliveryBaseOptions,
       replies: [payload],
@@ -505,6 +616,9 @@ export const dispatchTelegramMessage = async ({
     return result.delivered;
   };
   const emitPreviewFinalizedHook = (result: LaneDeliveryResult) => {
+    if (isDispatchSuperseded()) {
+      return;
+    }
     if (result.kind !== "preview-finalized") {
       return;
     }
@@ -519,35 +633,47 @@ export const dispatchTelegramMessage = async ({
       groupId: deliveryBaseOptions.mirrorGroupId,
     });
   };
-  const deliverLaneText = createLaneTextDeliverer({
-    lanes,
-    archivedAnswerPreviews,
-    activePreviewLifecycleByLane,
-    retainPreviewOnCleanupByLane,
-    draftMaxChars,
-    applyTextToPayload,
-    sendPayload,
-    flushDraftLane,
-    stopDraftLane: async (lane) => {
-      await lane.stream?.stop();
-    },
-    editPreview: async ({ messageId, text, previewButtons }) => {
-      await (telegramDeps.editMessageTelegram ?? editMessageTelegram)(chatId, messageId, text, {
-        api: bot.api,
-        cfg,
-        accountId: route.accountId,
-        linkPreview: telegramCfg.linkPreview,
-        buttons: previewButtons,
-      });
-    },
-    deletePreviewMessage: async (messageId) => {
-      await bot.api.deleteMessage(chatId, messageId);
-    },
-    log: logVerbose,
-    markDelivered: () => {
-      deliveryState.markDelivered();
-    },
-  });
+  let deliverLaneText: ReturnType<typeof createLaneTextDeliverer>;
+  try {
+    deliverLaneText = createLaneTextDeliverer({
+      lanes,
+      archivedAnswerPreviews,
+      activePreviewLifecycleByLane,
+      retainPreviewOnCleanupByLane,
+      draftMaxChars,
+      applyTextToPayload,
+      sendPayload,
+      flushDraftLane,
+      stopDraftLane: async (lane) => {
+        await lane.stream?.stop();
+      },
+      editPreview: async ({ messageId, text, previewButtons }) => {
+        if (isDispatchSuperseded()) {
+          return;
+        }
+        await (telegramDeps.editMessageTelegram ?? editMessageTelegram)(chatId, messageId, text, {
+          api: bot.api,
+          cfg,
+          accountId: route.accountId,
+          linkPreview: telegramCfg.linkPreview,
+          buttons: previewButtons,
+        });
+      },
+      deletePreviewMessage: async (messageId) => {
+        if (isDispatchSuperseded()) {
+          return;
+        }
+        await bot.api.deleteMessage(chatId, messageId);
+      },
+      log: logVerbose,
+      markDelivered: () => {
+        deliveryState.markDelivered();
+      },
+    });
+  } catch (err) {
+    releaseAbortFence();
+    throw err;
+  }
 
   let queuedFinal = false;
   let hadErrorReplyFailureOrSkip = false;
@@ -576,29 +702,41 @@ export const dispatchTelegramMessage = async ({
     }
   }
 
-  if (statusReactionController) {
-    void statusReactionController.setThinking();
+  try {
+    if (statusReactionController) {
+      void statusReactionController.setThinking();
+    }
+  } catch (err) {
+    releaseAbortFence();
+    throw err;
   }
 
-  const { onModelSelected, ...replyPipeline } = (
-    telegramDeps.createChannelReplyPipeline ?? createChannelReplyPipeline
-  )({
-    cfg,
-    agentId: route.agentId,
-    channel: "telegram",
-    accountId: route.accountId,
-    typing: {
-      start: sendTyping,
-      onStartError: (err) => {
-        logTypingFailure({
-          log: logVerbose,
-          channel: "telegram",
-          target: String(chatId),
-          error: err,
-        });
+  let onModelSelected: ReturnType<typeof createChannelReplyPipeline>["onModelSelected"];
+  let replyPipeline: Omit<ReturnType<typeof createChannelReplyPipeline>, "onModelSelected">;
+  try {
+    ({ onModelSelected, ...replyPipeline } = (
+      telegramDeps.createChannelReplyPipeline ?? createChannelReplyPipeline
+    )({
+      cfg,
+      agentId: route.agentId,
+      channel: "telegram",
+      accountId: route.accountId,
+      typing: {
+        start: sendTyping,
+        onStartError: (err) => {
+          logTypingFailure({
+            log: logVerbose,
+            channel: "telegram",
+            target: String(chatId),
+            error: err,
+          });
+        },
       },
-    },
-  });
+    }));
+  } catch (err) {
+    releaseAbortFence();
+    throw err;
+  }
 
   let dispatchError: unknown;
   try {
@@ -608,6 +746,9 @@ export const dispatchTelegramMessage = async ({
       dispatcherOptions: {
         ...replyPipeline,
         deliver: async (payload, info) => {
+          if (isDispatchSuperseded()) {
+            return;
+          }
           const clearPendingCompactionReplayBoundaryOnVisibleBoundary = (didDeliver: boolean) => {
             if (didDeliver && info.kind !== "final") {
               pendingCompactionReplayBoundary = false;
@@ -866,68 +1007,125 @@ export const dispatchTelegramMessage = async ({
     dispatchError = err;
     runtime.error?.(danger(`telegram dispatch failed: ${String(err)}`));
   } finally {
-    // Upstream assistant callbacks are fire-and-forget; drain queued lane work
-    // before stream cleanup so boundary rotations/materialization complete first.
-    await draftLaneEventQueue;
-    // Must stop() first to flush debounced content before clear() wipes state.
-    const streamCleanupStates = new Map<
-      NonNullable<DraftLaneState["stream"]>,
-      { shouldClear: boolean }
-    >();
-    const lanesToCleanup: Array<{ laneName: LaneName; lane: DraftLaneState }> = [
-      { laneName: "answer", lane: answerLane },
-      { laneName: "reasoning", lane: reasoningLane },
-    ];
-    for (const laneState of lanesToCleanup) {
-      const stream = laneState.lane.stream;
-      if (!stream) {
-        continue;
+    try {
+      // Upstream assistant callbacks are fire-and-forget; drain queued lane work
+      // before stream cleanup so boundary rotations/materialization complete first.
+      await draftLaneEventQueue;
+      if (isDispatchSuperseded()) {
+        if (answerLane.hasStreamedMessage || typeof answerLane.stream?.messageId() === "number") {
+          retainPreviewOnCleanupByLane.answer = true;
+        }
+        for (const archivedPreview of archivedAnswerPreviews) {
+          archivedPreview.deleteIfUnused = false;
+        }
       }
-      // Don't clear (delete) the stream if: (a) it was finalized, or
-      // (b) the active stream message is itself a boundary-finalized archive.
-      const activePreviewMessageId = stream.messageId();
-      const hasBoundaryFinalizedActivePreview =
-        laneState.laneName === "answer" &&
-        typeof activePreviewMessageId === "number" &&
-        archivedAnswerPreviews.some(
-          (p) => p.deleteIfUnused === false && p.messageId === activePreviewMessageId,
-        );
-      const shouldClear =
-        !retainPreviewOnCleanupByLane[laneState.laneName] && !hasBoundaryFinalizedActivePreview;
-      const existing = streamCleanupStates.get(stream);
-      if (!existing) {
-        streamCleanupStates.set(stream, { shouldClear });
-        continue;
+      // Must stop() first to flush debounced content before clear() wipes state.
+      const streamCleanupStates = new Map<
+        NonNullable<DraftLaneState["stream"]>,
+        { shouldClear: boolean }
+      >();
+      const lanesToCleanup: Array<{ laneName: LaneName; lane: DraftLaneState }> = [
+        { laneName: "answer", lane: answerLane },
+        { laneName: "reasoning", lane: reasoningLane },
+      ];
+      for (const laneState of lanesToCleanup) {
+        const stream = laneState.lane.stream;
+        if (!stream) {
+          continue;
+        }
+        // Don't clear (delete) the stream if: (a) it was finalized, or
+        // (b) the active stream message is itself a boundary-finalized archive.
+        const activePreviewMessageId = stream.messageId();
+        const hasBoundaryFinalizedActivePreview =
+          laneState.laneName === "answer" &&
+          typeof activePreviewMessageId === "number" &&
+          archivedAnswerPreviews.some(
+            (p) => p.deleteIfUnused === false && p.messageId === activePreviewMessageId,
+          );
+        const shouldClear =
+          !retainPreviewOnCleanupByLane[laneState.laneName] && !hasBoundaryFinalizedActivePreview;
+        const existing = streamCleanupStates.get(stream);
+        if (!existing) {
+          streamCleanupStates.set(stream, { shouldClear });
+          continue;
+        }
+        existing.shouldClear = existing.shouldClear && shouldClear;
       }
-      existing.shouldClear = existing.shouldClear && shouldClear;
+      for (const [stream, cleanupState] of streamCleanupStates) {
+        if (isDispatchSuperseded()) {
+          // A superseded dispatch must not final-flush a hidden short partial
+          // into a brand-new preview after the abort confirmation lands.
+          if (typeof stream.discard === "function") {
+            await stream.discard();
+          } else {
+            await stream.stop();
+          }
+          continue;
+        }
+        await stream.stop();
+        if (cleanupState.shouldClear && !isDispatchSuperseded()) {
+          await stream.clear();
+        }
+      }
+      for (const archivedPreview of archivedAnswerPreviews) {
+        if (isDispatchSuperseded()) {
+          break;
+        }
+        if (archivedPreview.deleteIfUnused === false) {
+          continue;
+        }
+        try {
+          await bot.api.deleteMessage(chatId, archivedPreview.messageId);
+        } catch (err) {
+          logVerbose(
+            `telegram: archived answer preview cleanup failed (${archivedPreview.messageId}): ${String(err)}`,
+          );
+        }
+      }
+      for (const messageId of archivedReasoningPreviewIds) {
+        if (isDispatchSuperseded()) {
+          break;
+        }
+        try {
+          await bot.api.deleteMessage(chatId, messageId);
+        } catch (err) {
+          logVerbose(
+            `telegram: archived reasoning preview cleanup failed (${messageId}): ${String(err)}`,
+          );
+        }
+      }
+    } finally {
+      dispatchWasSuperseded = isDispatchSuperseded();
+      releaseAbortFence();
     }
-    for (const [stream, cleanupState] of streamCleanupStates) {
-      await stream.stop();
-      if (cleanupState.shouldClear) {
-        await stream.clear();
-      }
+  }
+  if (dispatchWasSuperseded) {
+    if (statusReactionController) {
+      void Promise.resolve(statusReactionController.setDone()).catch((err: unknown) => {
+        logVerbose(`telegram: status reaction finalize failed: ${String(err)}`);
+      });
+    } else {
+      removeAckReactionAfterReply({
+        removeAfterReply: removeAckAfterReply,
+        ackReactionPromise,
+        ackReactionValue: ackReactionPromise ? "ack" : null,
+        remove: () =>
+          (reactionApi?.(chatId, msg.message_id ?? 0, []) ?? Promise.resolve()).then(() => {}),
+        onError: (err) => {
+          if (!msg.message_id) {
+            return;
+          }
+          logAckFailure({
+            log: logVerbose,
+            channel: "telegram",
+            target: `${chatId}/${msg.message_id}`,
+            error: err,
+          });
+        },
+      });
     }
-    for (const archivedPreview of archivedAnswerPreviews) {
-      if (archivedPreview.deleteIfUnused === false) {
-        continue;
-      }
-      try {
-        await bot.api.deleteMessage(chatId, archivedPreview.messageId);
-      } catch (err) {
-        logVerbose(
-          `telegram: archived answer preview cleanup failed (${archivedPreview.messageId}): ${String(err)}`,
-        );
-      }
-    }
-    for (const messageId of archivedReasoningPreviewIds) {
-      try {
-        await bot.api.deleteMessage(chatId, messageId);
-      } catch (err) {
-        logVerbose(
-          `telegram: archived reasoning preview cleanup failed (${messageId}): ${String(err)}`,
-        );
-      }
-    }
+    clearGroupHistory();
+    return;
   }
   let sentFallback = false;
   const deliverySummary = deliveryState.snapshot();
