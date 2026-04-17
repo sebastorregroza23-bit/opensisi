@@ -1,22 +1,16 @@
 import fs from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { createInterface } from "node:readline";
 import path from "node:path";
-import { URL } from "node:url";
-import type { AgentToolResult } from "@mariozechner/pi-agent-core";
 import { createEditTool, createReadTool, createWriteTool } from "@mariozechner/pi-coding-agent";
-import { isWindowsDrivePath } from "../infra/archive-path.js";
 import {
   appendFileWithinRoot,
-  SafeOpenError,
-  openFileWithinRoot,
   readFileWithinRoot,
   writeFileWithinRoot,
+  mkdirPathWithinRoot,
 } from "../infra/fs-safe.js";
+import { trySafeFileURLToPath } from "../infra/local-file-access.js";
 import { expandHomePrefix, resolveOsHomeDir } from "../infra/home-dir.js";
-import { hasEncodedFileUrlSeparator, trySafeFileURLToPath } from "../infra/local-file-access.js";
-import { detectMime } from "../media/mime.js";
-import { sniffMimeFromBase64 } from "../media/sniff-mime-from-base64.js";
-import type { ImageSanitizationLimits } from "./image-sanitization.js";
-import { toRelativeWorkspacePath } from "./path-policy.js";
 import { wrapEditToolWithRecovery } from "./pi-tools.host-edit.js";
 import {
   REQUIRED_PARAM_GROUPS,
@@ -24,10 +18,10 @@ import {
   getToolParamsRecord,
   wrapToolParamValidation,
 } from "./pi-tools.params.js";
-import type { AnyAgentTool } from "./pi-tools.types.js";
+import type { AnyAgentTool, AgentToolResult } from "./pi-tools.types.js";
 import { assertSandboxPath } from "./sandbox-paths.js";
 import type { SandboxFsBridge } from "./sandbox/fs-bridge.js";
-import { sanitizeToolResultImages } from "./tool-images.js";
+import { getImageMetadata, resizeToJpeg } from "../media/image-ops.js";
 
 export {
   REQUIRED_PARAM_GROUPS,
@@ -36,320 +30,472 @@ export {
   wrapToolParamValidation,
 } from "./pi-tools.params.js";
 
-// NOTE(steipete): Upstream read now does file-magic MIME detection; we keep the wrapper
-// to sanitize oversized images before they hit providers.
-type ToolContentBlock = AgentToolResult<unknown>["content"][number];
-type ImageContentBlock = Extract<ToolContentBlock, { type: "image" }>;
-type TextContentBlock = Extract<ToolContentBlock, { type: "text" }>;
+// Helper function to expand tilde to OS home directory
+function expandTildeToOsHome(filePath: string): string {
+  const home = resolveOsHomeDir();
+  return home ? expandHomePrefix(filePath, { home }) : filePath;
+}
 
-const DEFAULT_READ_PAGE_MAX_BYTES = 32 * 1024;
-const MAX_ADAPTIVE_READ_MAX_BYTES = 128 * 1024;
-const ADAPTIVE_READ_CONTEXT_SHARE = 0.1;
-const CHARS_PER_TOKEN_ESTIMATE = 4;
-const MAX_ADAPTIVE_READ_PAGES = 4;
+// Helper function for host file writes with tilde expansion
+async function writeHostFile(absolutePath: string, content: string): Promise<void> {
+  const resolved = path.resolve(expandTildeToOsHome(absolutePath));
+  await fs.mkdir(path.dirname(resolved), { recursive: true });
+  await fs.writeFile(resolved, content, "utf-8");
+}
+
+const normalizeToolParams = (params: unknown): Record<string, unknown> | undefined => {
+  if (!params) {
+    return undefined;
+  }
+  if (typeof params === "object") {
+    return params as Record<string, unknown>;
+  }
+  return undefined;
+};
+
+const CLAUDE_PARAM_GROUPS = {
+  read: [{ keys: ["path"] }] as const,
+  write: [{ keys: ["path", "content"] }] as const,
+  edit: [{ keys: ["file_path", "old_string", "new_string"] }] as const,
+};
 
 type OpenClawReadToolOptions = {
   modelContextWindowTokens?: number;
-  imageSanitization?: ImageSanitizationLimits;
+  imageSanitization?: import("./image-sanitization.js").ImageSanitizationLimits;
+  root?: string;
+  containerWorkdir?: string;
+  bridge?: SandboxFsBridge;
+  getBaseUrl?: () => string;
+  transformForTransport?: boolean; // Apply transport transformation
 };
 
-type ReadTruncationDetails = {
-  truncated: boolean;
-  outputLines: number;
-  firstLineExceedsLimit: boolean;
-};
-
-const READ_CONTINUATION_NOTICE_RE =
-  /\n\n\[(?:Showing lines [^\]]*?Use offset=\d+ to continue\.|\d+ more lines in file\. Use offset=\d+ to continue\.)\]\s*$/;
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
-
-function resolveAdaptiveReadMaxBytes(options?: OpenClawReadToolOptions): number {
-  const contextWindowTokens = options?.modelContextWindowTokens;
-  if (
-    typeof contextWindowTokens !== "number" ||
-    !Number.isFinite(contextWindowTokens) ||
-    contextWindowTokens <= 0
-  ) {
-    return DEFAULT_READ_PAGE_MAX_BYTES;
-  }
-  const fromContext = Math.floor(
-    contextWindowTokens * CHARS_PER_TOKEN_ESTIMATE * ADAPTIVE_READ_CONTEXT_SHARE,
-  );
-  return clamp(fromContext, DEFAULT_READ_PAGE_MAX_BYTES, MAX_ADAPTIVE_READ_MAX_BYTES);
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
-  }
-  if (bytes >= 1024) {
-    return `${Math.round(bytes / 1024)}KB`;
-  }
-  return `${bytes}B`;
-}
-
-function getToolResultText(result: AgentToolResult<unknown>): string | undefined {
-  const content = Array.isArray(result.content) ? result.content : [];
-  const textBlocks = content
-    .map((block) => {
-      if (
-        block &&
-        typeof block === "object" &&
-        (block as { type?: unknown }).type === "text" &&
-        typeof (block as { text?: unknown }).text === "string"
-      ) {
-        return (block as { text: string }).text;
-      }
-      return undefined;
-    })
-    .filter((value): value is string => typeof value === "string");
-  if (textBlocks.length === 0) {
-    return undefined;
-  }
-  return textBlocks.join("\n");
-}
-
-function withToolResultText(
-  result: AgentToolResult<unknown>,
-  text: string,
-): AgentToolResult<unknown> {
-  const content = Array.isArray(result.content) ? result.content : [];
-  let replaced = false;
-  const nextContent: ToolContentBlock[] = content.map((block) => {
-    if (
-      !replaced &&
-      block &&
-      typeof block === "object" &&
-      (block as { type?: unknown }).type === "text"
-    ) {
-      replaced = true;
-      return {
-        ...(block as TextContentBlock),
-        text,
-      };
+// Helper function to resolve absolute paths within workspace
+function resolveWorkspacePath(relativePath: string, root: string): string {
+  // If the path is already absolute, check if it's within root
+  if (path.isAbsolute(relativePath)) {
+    // If it's within root, use it directly
+    if (relativePath.startsWith(root)) {
+      return relativePath;
     }
-    return block;
+    // Otherwise, resolve relative to root (maintains original behavior for relative paths)
+    return path.join(root, relativePath);
+  }
+  // Relative path: join with root
+  return path.join(root, relativePath);
+}
+
+// Helper function to read text file with streaming/pagination support
+async function readTextFileStreaming(
+  filePath: string,
+  offset: number,
+  limit: number | undefined,
+  maxChars: number,
+  signal?: AbortSignal,
+): Promise<{ content: string; truncated: boolean; totalLines: number; totalChars: number }> {
+  return new Promise((resolve, reject) => {
+    const lines: string[] = [];
+    let totalLines = 0;
+    let totalChars = 0;
+    let collectedChars = 0;
+    let isTruncated = false;
+    
+    const startLine = Math.max(0, offset - 1);
+    const endLine = limit !== undefined ? startLine + limit : undefined;
+    
+    const readStream = createReadStream(filePath, { encoding: "utf-8" });
+    const rl = createInterface({
+      input: readStream,
+      crlfDelay: Infinity,
+    });
+    
+    let currentLineNumber = 0;
+    
+    rl.on("line", (line) => {
+      if (signal?.aborted) {
+        rl.close();
+        readStream.destroy();
+        reject(new Error("Read operation aborted"));
+        return;
+      }
+      
+      totalLines++;
+      
+      // Check if we've reached the requested range
+      const isInRange = currentLineNumber >= startLine && (endLine === undefined || currentLineNumber < endLine);
+      
+      if (isInRange) {
+        // Always add newline except for the last line we're collecting
+        // Since we don't know if this is the last line until we've processed all lines,
+        // we'll add newline to all collected lines and strip trailing newline at the end
+        const lineWithNewline = line + "\n";
+        const lineChars = lineWithNewline.length;
+        
+        // Check if adding this line would exceed maxChars
+        if (collectedChars + lineChars > maxChars) {
+          const remainingChars = maxChars - collectedChars;
+          if (remainingChars > 0) {
+            const partialLine = line.slice(0, remainingChars);
+            lines.push(partialLine);
+            collectedChars += partialLine.length;
+            totalChars += partialLine.length;
+          }
+          isTruncated = true;
+          rl.close();
+          readStream.destroy();
+          return;
+        }
+        
+        lines.push(lineWithNewline);
+        collectedChars += lineChars;
+        totalChars += line.length;
+      }
+      
+      currentLineNumber++;
+      
+      // Stop if we've collected the requested range
+      if (endLine !== undefined && currentLineNumber >= endLine) {
+        rl.close();
+        readStream.destroy();
+        return;
+      }
+      
+      // Stop if we've reached truncation limit
+      if (isTruncated) {
+        rl.close();
+        readStream.destroy();
+      }
+    });
+    
+    rl.on("close", () => {
+      let content = lines.join("");
+      
+      // Remove trailing newline if present (since we added newline to all lines)
+      if (content.endsWith("\n")) {
+        content = content.slice(0, -1);
+      }
+      
+      // Apply final truncation if needed (for cases where we didn't hit the line limit)
+      if (content.length > maxChars) {
+        content = content.slice(0, maxChars);
+        isTruncated = true;
+      }
+      
+      // Add truncation notice
+      if (isTruncated) {
+        content += `\n\n... [Content truncated to ${maxChars} chars]`;
+      }
+      
+      resolve({
+        content,
+        truncated: isTruncated,
+        totalLines,
+        totalChars,
+      });
+    });
+    
+    rl.on("error", (error) => {
+      reject(error);
+    });
+    
+    readStream.on("error", (error) => {
+      reject(error);
+    });
   });
-  if (replaced) {
+}
+
+// Helper function for bridge mode (falls back to full read since bridges don't support streaming)
+async function readTextFileBridge(
+  bridge: SandboxFsBridge,
+  filePath: string,
+  cwd: string,
+  offset: number,
+  limit: number | undefined,
+  maxChars: number,
+  signal?: AbortSignal,
+): Promise<{ content: string; truncated: boolean; totalLines: number }> {
+  const buffer = await bridge.readFile({
+    filePath,
+    cwd,
+    signal,
+  });
+  const text = Buffer.isBuffer(buffer) ? buffer.toString("utf-8") : String(buffer);
+  const lines = text.split("\n");
+  const totalLines = lines.length;
+  
+  const start = Math.max(0, Math.min(offset - 1, totalLines));
+  const end = limit !== undefined ? Math.min(start + limit, totalLines) : totalLines;
+  let content = lines.slice(start, end).join("\n");
+  
+  let truncated = false;
+  if (content.length > maxChars) {
+    content = content.slice(0, maxChars) + `\n\n... [Content truncated to ${maxChars} chars]`;
+    truncated = true;
+  }
+  
+  return { content, truncated, totalLines };
+}
+
+// --- OPERATIONS HELPERS ---
+
+function createSandboxReadOperations(params: SandboxToolParams) {
+  return {
+    readFile: (filePath: string) => params.bridge.readFile({ filePath, cwd: params.root }),
+    stat: (filePath: string) => params.bridge.stat({ filePath, cwd: params.root }),
+    readdir: async (filePath: string) => {
+      // Attempt to use readdir if available on the bridge
+      if (typeof (params.bridge as any).readdir === 'function') {
+        return await (params.bridge as any).readdir({ filePath, cwd: params.root });
+      }
+      // Throw an error instead of returning empty array
+      // This ensures the base tool can provide meaningful error feedback
+      // rather than silently reporting an empty directory
+      throw new Error(
+        `Directory listing not supported in sandbox mode for ${filePath}. ` +
+        `The current bridge implementation does not support readdir operations.`
+      );
+    },
+    access: (filePath: string) =>
+      params.bridge.stat({ filePath, cwd: params.root }).then((s) => {
+        if (!s) {
+          throw new Error("ENOENT");
+        }
+      }),
+  };
+}
+
+function createSandboxWriteOperations(params: SandboxToolParams) {
+  return {
+    writeFile: (filePath: string, data: string) =>
+      params.bridge.writeFile({ filePath, data, cwd: params.root, mkdir: true }),
+    mkdir: (filePath: string) => params.bridge.mkdirp({ filePath, cwd: params.root }),
+  };
+}
+
+function createSandboxEditOperations(params: SandboxToolParams) {
+  return {
+    readFile: (filePath: string) => params.bridge.readFile({ filePath, cwd: params.root }),
+    writeFile: (filePath: string, data: string) =>
+      params.bridge.writeFile({ filePath, data, cwd: params.root }),
+    access: (filePath: string) =>
+      params.bridge.stat({ filePath, cwd: params.root }).then((s) => {
+        if (!s) {
+          throw new Error("ENOENT");
+        }
+      }),
+  };
+}
+
+function createHostWriteOperations(
+  root: string,
+  options?: { workspaceOnly?: boolean },
+): {
+  writeFile: (filePath: string, data: string) => Promise<void>;
+  mkdir: (dir: string) => Promise<void>;
+} {
+  const workspaceOnly = options?.workspaceOnly ?? false;
+
+  if (!workspaceOnly) {
+    // When workspaceOnly is false, allow writes anywhere on the host
     return {
-      ...result,
-      content: nextContent as unknown as AgentToolResult<unknown>["content"],
-    };
+      mkdir: async (dir: string) => {
+        const resolved = path.resolve(expandTildeToOsHome(dir));
+        await fs.mkdir(resolved, { recursive: true });
+      },
+      writeFile: writeHostFile,
+    } as const;
   }
-  const textBlock = { type: "text", text } as unknown as TextContentBlock;
+
+  // When workspaceOnly is true, enforce workspace boundary
   return {
-    ...result,
-    content: [textBlock] as unknown as AgentToolResult<unknown>["content"],
+    writeFile: (relativePath: string, data: string) =>
+      writeFileWithinRoot({
+        rootDir: root,
+        relativePath,
+        data,
+        mkdir: true,
+      }),
+    mkdir: (relativePath: string) =>
+      mkdirPathWithinRoot({
+        rootDir: root,
+        relativePath,
+      }).then(() => {}),
   };
 }
 
-function extractReadTruncationDetails(
-  result: AgentToolResult<unknown>,
-): ReadTruncationDetails | null {
-  const details = (result as { details?: unknown }).details;
-  if (!details || typeof details !== "object") {
-    return null;
+function createHostEditOperations(
+  root: string,
+  options?: { workspaceOnly?: boolean },
+): {
+  readFile: (filePath: string) => Promise<Buffer>;
+  writeFile: (filePath: string, data: string) => Promise<void>;
+  access: (filePath: string) => Promise<void>;
+} {
+  const workspaceOnly = options?.workspaceOnly ?? false;
+
+  if (!workspaceOnly) {
+    // When workspaceOnly is false, allow edits anywhere on the host
+    return {
+      readFile: async (filePath: string) => {
+        const resolved = path.resolve(expandTildeToOsHome(filePath));
+        const content = await fs.readFile(resolved, "utf-8");
+        return Buffer.from(content, "utf-8");
+      },
+      writeFile: writeHostFile,
+      access: async (filePath: string) => {
+        const resolved = path.resolve(expandTildeToOsHome(filePath));
+        await fs.access(resolved);
+      },
+    } as const;
   }
-  const truncation = (details as { truncation?: unknown }).truncation;
-  if (!truncation || typeof truncation !== "object") {
-    return null;
-  }
-  const record = truncation as Record<string, unknown>;
-  if (record.truncated !== true) {
-    return null;
-  }
-  const outputLinesRaw = record.outputLines;
-  const outputLines =
-    typeof outputLinesRaw === "number" && Number.isFinite(outputLinesRaw)
-      ? Math.max(0, Math.floor(outputLinesRaw))
-      : 0;
+
+  // When workspaceOnly is true, enforce workspace boundary
   return {
-    truncated: true,
-    outputLines,
-    firstLineExceedsLimit: record.firstLineExceedsLimit === true,
-  };
-}
-
-function stripReadContinuationNotice(text: string): string {
-  return text.replace(READ_CONTINUATION_NOTICE_RE, "");
-}
-
-function stripReadTruncationContentDetails(
-  result: AgentToolResult<unknown>,
-): AgentToolResult<unknown> {
-  const details = (result as { details?: unknown }).details;
-  if (!details || typeof details !== "object") {
-    return result;
-  }
-
-  const detailsRecord = details as Record<string, unknown>;
-  const truncationRaw = detailsRecord.truncation;
-  if (!truncationRaw || typeof truncationRaw !== "object") {
-    return result;
-  }
-
-  const truncation = truncationRaw as Record<string, unknown>;
-  if (!Object.prototype.hasOwnProperty.call(truncation, "content")) {
-    return result;
-  }
-
-  const { content: _content, ...restTruncation } = truncation;
-  return {
-    ...result,
-    details: {
-      ...detailsRecord,
-      truncation: restTruncation,
+    readFile: (relativePath: string) =>
+      readFileWithinRoot({ rootDir: root, relativePath }).then((res) => res.buffer),
+    writeFile: (relativePath: string, data: string) =>
+      writeFileWithinRoot({
+        rootDir: root,
+        relativePath,
+        data,
+      }),
+    access: (relativePath: string) => {
+      // Resolve the path correctly for absolute paths within workspace
+      const resolvedPath = resolveWorkspacePath(relativePath, root);
+      return fs.access(resolvedPath);
     },
   };
 }
 
-async function executeReadWithAdaptivePaging(params: {
-  base: AnyAgentTool;
-  toolCallId: string;
-  args: Record<string, unknown>;
-  signal?: AbortSignal;
-  maxBytes: number;
-}): Promise<AgentToolResult<unknown>> {
-  const userLimit = params.args.limit;
-  const hasExplicitLimit =
-    typeof userLimit === "number" && Number.isFinite(userLimit) && userLimit > 0;
-  if (hasExplicitLimit) {
-    return await params.base.execute(params.toolCallId, params.args, params.signal);
+function getImageMimeType(ext: string): string {
+  if (ext === "svg") {
+    return "image/svg+xml";
   }
-
-  const offsetRaw = params.args.offset;
-  let nextOffset =
-    typeof offsetRaw === "number" && Number.isFinite(offsetRaw) && offsetRaw > 0
-      ? Math.floor(offsetRaw)
-      : 1;
-  let firstResult: AgentToolResult<unknown> | null = null;
-  let aggregatedText = "";
-  let aggregatedBytes = 0;
-  let capped = false;
-  let continuationOffset: number | undefined;
-
-  for (let page = 0; page < MAX_ADAPTIVE_READ_PAGES; page += 1) {
-    const pageArgs = { ...params.args, offset: nextOffset };
-    const pageResult = await params.base.execute(params.toolCallId, pageArgs, params.signal);
-    firstResult ??= pageResult;
-
-    const rawText = getToolResultText(pageResult);
-    if (typeof rawText !== "string") {
-      return pageResult;
-    }
-
-    const truncation = extractReadTruncationDetails(pageResult);
-    const canContinue =
-      Boolean(truncation?.truncated) &&
-      !truncation?.firstLineExceedsLimit &&
-      (truncation?.outputLines ?? 0) > 0 &&
-      page < MAX_ADAPTIVE_READ_PAGES - 1;
-    const pageText = canContinue ? stripReadContinuationNotice(rawText) : rawText;
-    const delimiter = aggregatedText ? "\n\n" : "";
-    const nextBytes = Buffer.byteLength(`${delimiter}${pageText}`, "utf-8");
-
-    if (aggregatedText && aggregatedBytes + nextBytes > params.maxBytes) {
-      capped = true;
-      continuationOffset = nextOffset;
-      break;
-    }
-
-    aggregatedText += `${delimiter}${pageText}`;
-    aggregatedBytes += nextBytes;
-
-    if (!canContinue || !truncation) {
-      return withToolResultText(pageResult, aggregatedText);
-    }
-
-    nextOffset += truncation.outputLines;
-    continuationOffset = nextOffset;
-
-    if (aggregatedBytes >= params.maxBytes) {
-      capped = true;
-      break;
-    }
+  if (ext === "jpg") {
+    return "image/jpeg";
   }
-
-  if (!firstResult) {
-    return await params.base.execute(params.toolCallId, params.args, params.signal);
-  }
-
-  let finalText = aggregatedText;
-  if (capped && continuationOffset) {
-    finalText += `\n\n[Read output capped at ${formatBytes(params.maxBytes)} for this call. Use offset=${continuationOffset} to continue.]`;
-  }
-  return withToolResultText(firstResult, finalText);
+  return `image/${ext}`;
 }
 
-function rewriteReadImageHeader(text: string, mimeType: string): string {
-  // pi-coding-agent uses: "Read image file [image/png]"
-  if (text.startsWith("Read image file [") && text.endsWith("]")) {
-    return `Read image file [${mimeType}]`;
-  }
-  return text;
+function getAudioMimeType(ext: string): string {
+  const mimeMap: Record<string, string> = {
+    mp3: "audio/mpeg",
+    wav: "audio/wav",
+    ogg: "audio/ogg",
+    m4a: "audio/mp4",
+    flac: "audio/flac",
+    aac: "audio/aac",
+    opus: "audio/opus",
+    wma: "audio/x-ms-wma",
+    webm: "audio/webm", // Audio-only WebM files
+  };
+  return mimeMap[ext] ?? "audio/mpeg";
 }
 
-async function normalizeReadImageResult(
-  result: AgentToolResult<unknown>,
-  filePath: string,
-): Promise<AgentToolResult<unknown>> {
-  const content = Array.isArray(result.content) ? result.content : [];
+function getVideoMimeType(ext: string): string {
+  const mimeMap: Record<string, string> = {
+    mp4: "video/mp4",
+    webm: "video/webm",
+    mov: "video/quicktime",
+    avi: "video/x-msvideo",
+    mkv: "video/x-matroska",
+    m4v: "video/x-m4v",
+    mpg: "video/mpeg",
+    mpeg: "video/mpeg",
+  };
+  return mimeMap[ext] ?? "video/mp4";
+}
 
-  const image = content.find(
-    (b): b is ImageContentBlock =>
-      !!b &&
-      typeof b === "object" &&
-      (b as { type?: unknown }).type === "image" &&
-      typeof (b as { data?: unknown }).data === "string" &&
-      typeof (b as { mimeType?: unknown }).mimeType === "string",
-  );
-  if (!image) {
-    return result;
+function normalizePathForUrl(filePath: string): string {
+  // Convert Windows backslashes to forward slashes
+  const normalized = filePath.replace(/\\/g, "/");
+  
+  // Handle Windows drive letters: "C:/" -> "/C:/"
+  // This ensures the URL path is absolute and valid
+  if (/^[a-zA-Z]:\//.test(normalized) || /^[a-zA-Z]:$/.test(normalized)) {
+    return `/${normalized}`;
   }
-
-  if (!image.data.trim()) {
-    throw new Error(`read: image payload is empty (${filePath})`);
+  
+  // Ensure Unix absolute paths start with /
+  if (!normalized.startsWith("/") && path.isAbsolute(filePath)) {
+    return `/${normalized}`;
   }
+  
+  return normalized;
+}
 
-  const sniffed = await sniffMimeFromBase64(image.data);
-  if (!sniffed) {
-    return result;
-  }
+function getMediaUrl(filePath: string, getBaseUrl?: () => string): string {
+  const normalizedPath = normalizePathForUrl(filePath);
+  const encodedPath = normalizedPath.split("/").map(encodeURIComponent).join("/");
+  
+  // Use dynamic base URL if provided, otherwise fall back to localhost
+  const baseUrl = getBaseUrl?.() || "http://localhost:18791";
+  
+  // Ensure no double slashes
+  const cleanBaseUrl = baseUrl.replace(/\/$/, "");
+  return `${cleanBaseUrl}${encodedPath}`;
+}
 
-  if (!sniffed.startsWith("image/")) {
-    throw new Error(
-      `read: file looks like ${sniffed} but was treated as ${image.mimeType} (${filePath})`,
-    );
-  }
+type SandboxToolParams = {
+  root: string;
+  bridge: SandboxFsBridge;
+  modelContextWindowTokens?: number;
+  imageSanitization?: import("./image-sanitization.js").ImageSanitizationLimits;
+};
 
-  if (sniffed === image.mimeType) {
-    return result;
-  }
+export function createSandboxedReadTool(params: SandboxToolParams) {
+  const base = createReadTool(params.root, {
+    operations: createSandboxReadOperations(params),
+  }) as unknown as AnyAgentTool;
+  return createOpenClawReadTool(base, {
+    root: params.root,
+    modelContextWindowTokens: params.modelContextWindowTokens,
+    imageSanitization: params.imageSanitization,
+    bridge: params.bridge,
+    transformForTransport: false, // Webchat doesn't need transform
+  } as OpenClawReadToolOptions);
+}
 
-  const nextContent = content.map((block) => {
-    if (block && typeof block === "object" && (block as { type?: unknown }).type === "image") {
-      const b = block as ImageContentBlock & { mimeType: string };
-      return { ...b, mimeType: sniffed } satisfies ImageContentBlock;
-    }
-    if (
-      block &&
-      typeof block === "object" &&
-      (block as { type?: unknown }).type === "text" &&
-      typeof (block as { text?: unknown }).text === "string"
-    ) {
-      const b = block as TextContentBlock & { text: string };
-      return {
-        ...b,
-        text: rewriteReadImageHeader(b.text, sniffed),
-      } satisfies TextContentBlock;
-    }
-    return block;
+export function createSandboxedWriteTool(params: SandboxToolParams) {
+  const base = createWriteTool(params.root, {
+    operations: createSandboxWriteOperations(params),
+  }) as unknown as AnyAgentTool;
+  return wrapToolParamValidation(base, REQUIRED_PARAM_GROUPS.write);
+}
+
+export function createSandboxedEditTool(params: SandboxToolParams) {
+  const base = createEditTool(params.root, {
+    operations: createSandboxEditOperations(params),
+  }) as unknown as AnyAgentTool;
+  const withRecovery = wrapEditToolWithRecovery(base, {
+    root: params.root,
+    readFile: async (absolutePath: string) =>
+      (await params.bridge.readFile({ filePath: absolutePath, cwd: params.root })).toString("utf8"),
   });
+  return wrapToolParamValidation(withRecovery, REQUIRED_PARAM_GROUPS.edit);
+}
 
-  return { ...result, content: nextContent };
+export function createHostWorkspaceWriteTool(
+  root: string,
+  options?: { workspaceOnly?: boolean },
+) {
+  const base = createWriteTool(root, {
+    operations: createHostWriteOperations(root, options),
+  }) as unknown as AnyAgentTool;
+  return wrapToolParamValidation(base, REQUIRED_PARAM_GROUPS.write);
+}
+
+export function createHostWorkspaceEditTool(
+  root: string,
+  options?: { workspaceOnly?: boolean },
+) {
+  const base = createEditTool(root, {
+    operations: createHostEditOperations(root, options),
+  }) as unknown as AnyAgentTool;
+  const withRecovery = wrapEditToolWithRecovery(base, {
+    root,
+    readFile: (absolutePath: string) => fs.readFile(absolutePath, "utf-8"),
+  });
+  return wrapToolParamValidation(withRecovery, REQUIRED_PARAM_GROUPS.edit);
 }
 
 export function wrapToolWorkspaceRootGuard(tool: AnyAgentTool, root: string): AnyAgentTool {
@@ -379,8 +525,7 @@ function mapContainerPathToWorkspaceRoot(params: {
     if (localFilePath) {
       candidate = localFilePath;
     } else {
-      // Windows rejects posix-style file:///workspace/... in fileURLToPath; map via URL pathname
-      // when it clearly refers to the container workdir (same idea as sandbox-paths).
+      // Windows fallback: handle container-style file:///workspace/... paths
       let parsed: URL;
       try {
         parsed = new URL(candidate);
@@ -394,22 +539,22 @@ function mapContainerPathToWorkspaceRoot(params: {
       if (host && host !== "localhost") {
         return params.filePath;
       }
-      if (hasEncodedFileUrlSeparator(parsed.pathname)) {
-        return params.filePath;
-      }
       let normalizedPathname: string;
       try {
         normalizedPathname = decodeURIComponent(parsed.pathname).replace(/\\/g, "/");
       } catch {
         return params.filePath;
       }
+      // Only map if the path is within the container workdir
       if (
-        normalizedPathname !== normalizedWorkdir &&
-        !normalizedPathname.startsWith(`${normalizedWorkdir}/`)
+        normalizedPathname === normalizedWorkdir ||
+        normalizedPathname.startsWith(`${normalizedWorkdir}/`)
       ) {
+        candidate = normalizedPathname;
+      } else {
+        // Not a container workdir path, keep original
         return params.filePath;
       }
-      candidate = normalizedPathname;
     }
   }
 
@@ -435,13 +580,9 @@ export function resolveToolPathAgainstWorkspaceRoot(params: {
 }): string {
   const mapped = mapContainerPathToWorkspaceRoot(params);
   const candidate = mapped.startsWith("@") ? mapped.slice(1) : mapped;
-  if (isWindowsDrivePath(candidate)) {
-    return path.win32.normalize(candidate);
-  }
-  if (path.isAbsolute(candidate)) {
-    return path.resolve(candidate);
-  }
-  return path.resolve(params.root, candidate || ".");
+  return path.isAbsolute(candidate)
+    ? path.resolve(candidate)
+    : path.resolve(params.root, candidate || ".");
 }
 
 type MemoryFlushAppendOnlyWriteOptions = {
@@ -512,7 +653,9 @@ async function appendMemoryFlushContent(params: {
     signal: params.signal,
   });
   const separator =
-    existing.length > 0 && !existing.endsWith("\n") && !params.content.startsWith("\n") ? "\n" : "";
+    existing.length > 0 && !existing.endsWith("\n") && !params.content.startsWith("\n")
+      ? "\n"
+      : "";
   const next = `${existing}${separator}${params.content}`;
   if (params.sandbox) {
     const parent = path.posix.dirname(params.relativePath);
@@ -574,6 +717,7 @@ export function wrapToolMemoryFlushAppendOnlyWrite(
         signal,
       });
       return {
+        toolCallId,
         content: [{ type: "text", text: `Appended content to ${options.relativePath}.` }],
         details: {
           path: options.relativePath,
@@ -621,249 +765,314 @@ export function wrapToolWorkspaceRootGuardWithOptions(
   };
 }
 
-type SandboxToolParams = {
-  root: string;
-  bridge: SandboxFsBridge;
-  modelContextWindowTokens?: number;
-  imageSanitization?: ImageSanitizationLimits;
-};
+// Supported media file extensions for the read tool
+const IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "gif", "bmp", "webp", "svg"]);
+// WebM is included in both audio and video extensions, with audio taking precedence
+// This ensures audio-only WebM files are correctly identified as audio
+const AUDIO_EXTENSIONS = new Set(["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus", "wma", "webm"]);
+const VIDEO_EXTENSIONS = new Set(["mp4", "webm", "mov", "avi", "mkv", "m4v", "mpg", "mpeg"]);
+const MAX_DIR_ENTRIES = 200;
 
-export function createSandboxedReadTool(params: SandboxToolParams) {
-  const base = createReadTool(params.root, {
-    operations: createSandboxReadOperations(params),
-  }) as unknown as AnyAgentTool;
-  return createOpenClawReadTool(base, {
-    modelContextWindowTokens: params.modelContextWindowTokens,
-    imageSanitization: params.imageSanitization,
+// Transform function for transports to use
+export function transformToolResultForTransport(result: AgentToolResult): AgentToolResult {
+  if (!result.content || !Array.isArray(result.content)) {
+    return result;
+  }
+
+  const transformedContent = result.content.map((block: any) => {
+    // Transform image blocks - convert to text with just filename
+    if (block.type === 'image' && block.source && block.source.type === 'base64') {
+      return {
+        type: 'text',
+        text: block.filename || 'image',
+      };
+    }
+    
+    // Audio blocks - convert to text with just filename
+    if (block.type === 'audio') {
+      return {
+        type: 'text',
+        text: block.filename || 'audio',
+      };
+    }
+    
+    // Video blocks - convert to text with just filename
+    if (block.type === 'video') {
+      return {
+        type: 'text',
+        text: block.filename || 'video',
+      };
+    }
+    
+    return block;
   });
-}
 
-export function createSandboxedWriteTool(params: SandboxToolParams) {
-  const base = createWriteTool(params.root, {
-    operations: createSandboxWriteOperations(params),
-  }) as unknown as AnyAgentTool;
-  return wrapToolParamValidation(base, REQUIRED_PARAM_GROUPS.write);
-}
-
-export function createSandboxedEditTool(params: SandboxToolParams) {
-  const base = createEditTool(params.root, {
-    operations: createSandboxEditOperations(params),
-  }) as unknown as AnyAgentTool;
-  const withRecovery = wrapEditToolWithRecovery(base, {
-    root: params.root,
-    readFile: async (absolutePath: string) =>
-      (await params.bridge.readFile({ filePath: absolutePath, cwd: params.root })).toString("utf8"),
-  });
-  return wrapToolParamValidation(withRecovery, REQUIRED_PARAM_GROUPS.edit);
-}
-
-export function createHostWorkspaceWriteTool(root: string, options?: { workspaceOnly?: boolean }) {
-  const base = createWriteTool(root, {
-    operations: createHostWriteOperations(root, options),
-  }) as unknown as AnyAgentTool;
-  return wrapToolParamValidation(base, REQUIRED_PARAM_GROUPS.write);
-}
-
-export function createHostWorkspaceEditTool(root: string, options?: { workspaceOnly?: boolean }) {
-  const base = createEditTool(root, {
-    operations: createHostEditOperations(root, options),
-  }) as unknown as AnyAgentTool;
-  const withRecovery = wrapEditToolWithRecovery(base, {
-    root,
-    readFile: (absolutePath: string) => fs.readFile(absolutePath, "utf-8"),
-  });
-  return wrapToolParamValidation(withRecovery, REQUIRED_PARAM_GROUPS.edit);
+  return {
+    ...result,
+    content: transformedContent as any,
+  };
 }
 
 export function createOpenClawReadTool(
   base: AnyAgentTool,
   options?: OpenClawReadToolOptions,
 ): AnyAgentTool {
+  const useBridge = !!options?.bridge;
+
   return {
     ...base,
-    execute: async (toolCallId, params, signal) => {
-      const record = getToolParamsRecord(params);
-      assertRequiredParams(record, REQUIRED_PARAM_GROUPS.read, base.name);
-      const result = await executeReadWithAdaptivePaging({
-        base,
-        toolCallId,
-        args: record ?? {},
-        signal,
-        maxBytes: resolveAdaptiveReadMaxBytes(options),
+    execute: async (toolCallId, params, signal, _onUpdate): Promise<AgentToolResult> => {
+      if (signal?.aborted) {
+        throw new Error("Read operation aborted");
+      }
+
+      const normalized = normalizeToolParams(params);
+      const record =
+        normalized ??
+        (params && typeof params === "object" ? (params as Record<string, unknown>) : undefined);
+      assertRequiredParams(record, CLAUDE_PARAM_GROUPS.read, base.name);
+
+      const rawPath = typeof record?.path === "string" ? record.path : ".";
+      const offset = typeof record?.offset === "number" ? record.offset : 0;
+      const limit = typeof record?.limit === "number" ? record.limit : undefined;
+
+      const rootDirResolved = options?.root ? path.resolve(options.root) : process.cwd();
+
+      const inputPath = resolveToolPathAgainstWorkspaceRoot({
+        filePath: rawPath,
+        root: rootDirResolved,
+        containerWorkdir: options?.containerWorkdir,
       });
-      const filePath = typeof record?.path === "string" ? record.path : "<unknown>";
-      const strippedDetailsResult = stripReadTruncationContentDetails(result);
-      const normalizedResult = await normalizeReadImageResult(strippedDetailsResult, filePath);
-      return sanitizeToolResultImages(
-        normalizedResult,
-        `read:${filePath}`,
-        options?.imageSanitization,
-      );
+
+      try {
+        let stats;
+        let isDirectory = false;
+        let fileSize = 0;
+
+        if (useBridge) {
+          const bridgeStats = await options.bridge!.stat({
+            filePath: inputPath,
+            cwd: rootDirResolved,
+            signal,
+          });
+          if (!bridgeStats) {
+            throw new Error(`ENOENT: ${inputPath} not found in sandbox`);
+          }
+          isDirectory = bridgeStats.type === "directory";
+          fileSize = bridgeStats.size;
+          stats = { size: fileSize, isDirectory: () => isDirectory };
+        } else {
+          stats = await fs.stat(inputPath);
+          isDirectory = stats.isDirectory();
+          fileSize = stats.size;
+        }
+
+        if (isDirectory) {
+          const result = await base.execute(toolCallId, params, signal);
+          
+          if (options?.transformForTransport) {
+            return transformToolResultForTransport(result);
+          }
+          
+          return result;
+        }
+
+        const ext = inputPath.toLowerCase().split(".").pop() ?? "";
+        const fileName = path.basename(inputPath);
+        
+        const mediaUrl = getMediaUrl(inputPath, options?.getBaseUrl);
+
+        let result: AgentToolResult;
+
+        // Check audio extensions first - this ensures WebM files are treated as audio
+        // when they contain audio-only content (most common use case for WebM in AI contexts)
+        if (AUDIO_EXTENSIONS.has(ext)) {
+          const mimeType = getAudioMimeType(ext);
+
+          result = {
+            toolCallId,
+            content: [
+              {
+                type: "audio",
+                url: mediaUrl,
+                filename: fileName,
+                mimeType: mimeType,
+              } as any,
+            ],
+            details: { path: inputPath, size: fileSize },
+          } as AgentToolResult;
+        } else if (IMAGE_EXTENSIONS.has(ext)) {
+          if (signal?.aborted) {
+            throw new Error("Read operation aborted");
+          }
+
+          let fileBuffer: Buffer;
+          if (useBridge) {
+            const buffer = await options.bridge!.readFile({
+              filePath: inputPath,
+              cwd: rootDirResolved,
+              signal,
+            });
+            fileBuffer = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+          } else {
+            fileBuffer = await fs.readFile(inputPath);
+          }
+
+          let mimeType = getImageMimeType(ext);
+          let sanitizationFailed = false;
+
+          if (options?.imageSanitization) {
+            try {
+              const maxDimensionPx = options.imageSanitization.maxDimensionPx || 3840;
+              const maxBytes = options.imageSanitization.maxBytes || 5 * 1024 * 1024;
+
+              // Always check byte size first, regardless of metadata availability
+              const needsByteSizeSanitization = fileBuffer.length > maxBytes;
+
+              let meta = null;
+              try {
+                meta = await getImageMetadata(fileBuffer);
+              } catch (metaError) {
+                console.warn(`Image metadata extraction failed for ${fileName}:`, metaError);
+                // Continue with sanitization even if metadata extraction fails
+              }
+
+              const needsDimensionSanitization = meta?.width && meta?.height && 
+                (meta.width > maxDimensionPx || meta.height > maxDimensionPx);
+
+              // Apply sanitization if either condition is met
+              if (needsByteSizeSanitization || needsDimensionSanitization) {
+                try {
+                  const resized = await resizeToJpeg({
+                    buffer: fileBuffer,
+                    maxSide: maxDimensionPx,
+                    quality: 85,
+                    withoutEnlargement: true,
+                  });
+                  fileBuffer = Buffer.from(resized);
+                  mimeType = "image/jpeg";
+                } catch (resizeError) {
+                  console.error(`Image resize failed for ${fileName}:`, resizeError);
+                  sanitizationFailed = true;
+                  // Don't rethrow - we'll handle the failure by returning a text error
+                }
+              }
+            } catch (sanitizeError) {
+              console.error(`Image sanitization failed for ${fileName}:`, sanitizeError);
+              sanitizationFailed = true;
+            }
+          }
+
+          // If sanitization failed, return error text instead of potentially invalid image data
+          if (sanitizationFailed) {
+            result = {
+              toolCallId,
+              content: [
+                { 
+                  type: "text", 
+                  text: `Error: Unable to process image file '${fileName}'. The file may be corrupted, malformed, or too large to handle.` 
+                },
+              ],
+              details: { path: inputPath, error: "Image sanitization failed" },
+            } as AgentToolResult;
+          } else {
+            result = {
+              toolCallId,
+              content: [
+                {
+                  type: "image",
+                  source: {
+                    type: "base64",
+                    media_type: mimeType,
+                    data: fileBuffer.toString("base64"),
+                  },
+                } as any,
+                { type: "text", text: `${fileName}` },
+              ],
+              details: { path: inputPath, size: fileBuffer.length },
+            } as AgentToolResult;
+          }
+        } else if (VIDEO_EXTENSIONS.has(ext)) {
+          const mimeType = getVideoMimeType(ext);
+
+          result = {
+            toolCallId,
+            content: [
+              {
+                type: "video",
+                url: mediaUrl,
+                filename: fileName,
+                mimeType: mimeType,
+              } as any,
+            ],
+            details: { path: inputPath, size: fileSize },
+          } as AgentToolResult;
+        } else {
+          if (signal?.aborted) {
+            throw new Error("Read operation aborted");
+          }
+
+          const maxChars = options?.modelContextWindowTokens
+            ? options.modelContextWindowTokens * 3
+            : 32000;
+
+          let text: string;
+          let truncated = false;
+
+          if (useBridge) {
+            const bridgeResult = await readTextFileBridge(
+              options.bridge!,
+              inputPath,
+              rootDirResolved,
+              offset,
+              limit,
+              maxChars,
+              signal,
+            );
+            text = bridgeResult.content;
+            truncated = bridgeResult.truncated;
+          } else {
+            const streamResult = await readTextFileStreaming(
+              inputPath,
+              offset,
+              limit,
+              maxChars,
+              signal,
+            );
+            text = streamResult.content;
+            truncated = streamResult.truncated;
+          }
+
+          result = {
+            toolCallId,
+            content: [{ type: "text", text }],
+            details: { path: inputPath, size: fileSize, offset, limit, truncated },
+          } as AgentToolResult;
+        }
+
+        if (options?.transformForTransport) {
+          result = transformToolResultForTransport(result);
+        }
+
+        return result;
+      } catch (error) {
+        if (signal?.aborted || (error as Error).message === "Read operation aborted") {
+          throw error;
+        }
+        
+        const err = error as Error & { code?: string };
+        if (err.name === "AbortError" || err.code === "ABORT_ERR") {
+          throw error;
+        }
+        
+        return {
+          toolCallId,
+          content: [
+            { type: "text", text: `Error reading path: ${err.message}` },
+          ],
+          details: { path: inputPath },
+        } as AgentToolResult;
+      }
     },
   };
-}
-
-function createSandboxReadOperations(params: SandboxToolParams) {
-  return {
-    readFile: (absolutePath: string) =>
-      params.bridge.readFile({ filePath: absolutePath, cwd: params.root }),
-    access: async (absolutePath: string) => {
-      const stat = await params.bridge.stat({ filePath: absolutePath, cwd: params.root });
-      if (!stat) {
-        throw createFsAccessError("ENOENT", absolutePath);
-      }
-    },
-    detectImageMimeType: async (absolutePath: string) => {
-      const buffer = await params.bridge.readFile({ filePath: absolutePath, cwd: params.root });
-      const mime = await detectMime({ buffer, filePath: absolutePath });
-      return mime && mime.startsWith("image/") ? mime : undefined;
-    },
-  } as const;
-}
-
-function createSandboxWriteOperations(params: SandboxToolParams) {
-  return {
-    mkdir: async (dir: string) => {
-      await params.bridge.mkdirp({ filePath: dir, cwd: params.root });
-    },
-    writeFile: async (absolutePath: string, content: string) => {
-      await params.bridge.writeFile({ filePath: absolutePath, cwd: params.root, data: content });
-    },
-  } as const;
-}
-
-function createSandboxEditOperations(params: SandboxToolParams) {
-  return {
-    readFile: (absolutePath: string) =>
-      params.bridge.readFile({ filePath: absolutePath, cwd: params.root }),
-    writeFile: (absolutePath: string, content: string) =>
-      params.bridge.writeFile({ filePath: absolutePath, cwd: params.root, data: content }),
-    access: async (absolutePath: string) => {
-      const stat = await params.bridge.stat({ filePath: absolutePath, cwd: params.root });
-      if (!stat) {
-        throw createFsAccessError("ENOENT", absolutePath);
-      }
-    },
-  } as const;
-}
-
-function expandTildeToOsHome(filePath: string): string {
-  const home = resolveOsHomeDir();
-  return home ? expandHomePrefix(filePath, { home }) : filePath;
-}
-
-async function writeHostFile(absolutePath: string, content: string) {
-  const resolved = path.resolve(expandTildeToOsHome(absolutePath));
-  await fs.mkdir(path.dirname(resolved), { recursive: true });
-  await fs.writeFile(resolved, content, "utf-8");
-}
-
-function createHostWriteOperations(root: string, options?: { workspaceOnly?: boolean }) {
-  const workspaceOnly = options?.workspaceOnly ?? false;
-
-  if (!workspaceOnly) {
-    // When workspaceOnly is false, allow writes anywhere on the host
-    return {
-      mkdir: async (dir: string) => {
-        const resolved = path.resolve(expandTildeToOsHome(dir));
-        await fs.mkdir(resolved, { recursive: true });
-      },
-      writeFile: writeHostFile,
-    } as const;
-  }
-
-  // When workspaceOnly is true, enforce workspace boundary
-  return {
-    mkdir: async (dir: string) => {
-      const relative = toRelativeWorkspacePath(root, dir, { allowRoot: true });
-      const resolved = relative ? path.resolve(root, relative) : path.resolve(root);
-      await assertSandboxPath({ filePath: resolved, cwd: root, root });
-      await fs.mkdir(resolved, { recursive: true });
-    },
-    writeFile: async (absolutePath: string, content: string) => {
-      const relative = toRelativeWorkspacePath(root, absolutePath);
-      await writeFileWithinRoot({
-        rootDir: root,
-        relativePath: relative,
-        data: content,
-        mkdir: true,
-      });
-    },
-  } as const;
-}
-
-function createHostEditOperations(root: string, options?: { workspaceOnly?: boolean }) {
-  const workspaceOnly = options?.workspaceOnly ?? false;
-
-  if (!workspaceOnly) {
-    // When workspaceOnly is false, allow edits anywhere on the host
-    return {
-      readFile: async (absolutePath: string) => {
-        const resolved = path.resolve(expandTildeToOsHome(absolutePath));
-        return await fs.readFile(resolved);
-      },
-      writeFile: writeHostFile,
-      access: async (absolutePath: string) => {
-        const resolved = path.resolve(expandTildeToOsHome(absolutePath));
-        await fs.access(resolved);
-      },
-    } as const;
-  }
-
-  // When workspaceOnly is true, enforce workspace boundary
-  return {
-    readFile: async (absolutePath: string) => {
-      const relative = toRelativeWorkspacePath(root, absolutePath);
-      const safeRead = await readFileWithinRoot({
-        rootDir: root,
-        relativePath: relative,
-      });
-      return safeRead.buffer;
-    },
-    writeFile: async (absolutePath: string, content: string) => {
-      const relative = toRelativeWorkspacePath(root, absolutePath);
-      await writeFileWithinRoot({
-        rootDir: root,
-        relativePath: relative,
-        data: content,
-        mkdir: true,
-      });
-    },
-    access: async (absolutePath: string) => {
-      let relative: string;
-      try {
-        relative = toRelativeWorkspacePath(root, absolutePath);
-      } catch {
-        // Path escapes workspace root.  Don't throw here – the upstream
-        // library replaces any `access` error with a misleading "File not
-        // found" message.  By returning silently the subsequent `readFile`
-        // call will throw the same "Path escapes workspace root" error
-        // through a code-path that propagates the original message.
-        return;
-      }
-      try {
-        const opened = await openFileWithinRoot({
-          rootDir: root,
-          relativePath: relative,
-        });
-        await opened.handle.close().catch(() => {});
-      } catch (error) {
-        if (error instanceof SafeOpenError && error.code === "not-found") {
-          throw createFsAccessError("ENOENT", absolutePath);
-        }
-        if (error instanceof SafeOpenError && error.code === "outside-workspace") {
-          // Don't throw here – see the comment above about the upstream
-          // library swallowing access errors as "File not found".
-          return;
-        }
-        throw error;
-      }
-    },
-  } as const;
-}
-
-function createFsAccessError(code: string, filePath: string): NodeJS.ErrnoException {
-  const error = new Error(`Sandbox FS error (${code}): ${filePath}`) as NodeJS.ErrnoException;
-  error.code = code;
-  return error;
 }
