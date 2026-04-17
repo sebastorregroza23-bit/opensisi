@@ -234,16 +234,18 @@ describe("buildWorkspaceSkillCommandSpecs", () => {
       "utf-8",
     );
 
-    const commands = buildWorkspaceSkillCommandSpecs(workspaceDir, {
-      ...resolveTestSkillDirs(workspaceDir),
-      config: {
-        plugins: {
-          entries: {
-            "compound-bundle": { enabled: true },
+    const commands = withPathResolutionEnv(tempHome!.home, { PATH: "" }, () =>
+      buildWorkspaceSkillCommandSpecs(workspaceDir, {
+        ...resolveTestSkillDirs(workspaceDir),
+        config: {
+          plugins: {
+            entries: {
+              "compound-bundle": { enabled: true },
+            },
           },
         },
-      },
-    });
+      }),
+    );
 
     expect(commands).toEqual(
       expect.arrayContaining([
