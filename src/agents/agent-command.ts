@@ -1,4 +1,5 @@
 import { getAcpSessionManager } from "../acp/control-plane/manager.js";
+import type { AcpSessionResolution } from "../acp/control-plane/manager.types.js";
 import { resolveAcpAgentPolicyError, resolveAcpDispatchPolicyError } from "../acp/policy.js";
 import { toAcpRuntimeError } from "../acp/runtime/errors.js";
 import { resolveAcpSessionCwd } from "../acp/runtime/session-identifiers.js";
@@ -39,6 +40,7 @@ import { resolveMessageChannel } from "../utils/message-channel.js";
 import {
   listAgentIds,
   resolveAgentDir,
+  resolveAgentConfig,
   resolveEffectiveModelFallbacks,
   resolveSessionAgentId,
   resolveAgentSkillsFilter,
@@ -309,7 +311,34 @@ async function prepareAgentCommandExecution(
       );
     }
   }
-  const agentCfg = cfg.agents?.defaults;
+  // Resolve sessionAgentId and sessionResolution early for agent config selection
+  const sessionResolution = resolveSession({
+    cfg,
+    to: opts.to,
+    sessionId: opts.sessionId,
+    sessionKey: opts.sessionKey,
+    agentId: agentIdOverride,
+  });
+
+  const {
+    sessionId,
+    sessionKey,
+    sessionEntry: sessionEntryRaw,
+    sessionStore,
+    storePath,
+    isNewSession,
+    persistedThinking,
+    persistedVerbose,
+  } = sessionResolution;
+  const sessionAgentId =
+    agentIdOverride ??
+    resolveSessionAgentId({
+      sessionKey: sessionKey ?? opts.sessionKey?.trim(),
+      config: cfg,
+    });
+
+  const resolvedAgentCfg = resolveAgentConfig(cfg, sessionAgentId);
+  const agentCfg = resolvedAgentCfg ?? cfg.agents?.defaults;
   const configuredModel = resolveConfiguredModelRef({
     cfg,
     defaultProvider: DEFAULT_PROVIDER,
@@ -347,30 +376,6 @@ async function prepareAgentCommandExecution(
     overrideSeconds: timeoutSecondsRaw,
   });
 
-  const sessionResolution = resolveSession({
-    cfg,
-    to: opts.to,
-    sessionId: opts.sessionId,
-    sessionKey: opts.sessionKey,
-    agentId: agentIdOverride,
-  });
-
-  const {
-    sessionId,
-    sessionKey,
-    sessionEntry: sessionEntryRaw,
-    sessionStore,
-    storePath,
-    isNewSession,
-    persistedThinking,
-    persistedVerbose,
-  } = sessionResolution;
-  const sessionAgentId =
-    agentIdOverride ??
-    resolveSessionAgentId({
-      sessionKey: sessionKey ?? opts.sessionKey?.trim(),
-      config: cfg,
-    });
   const outboundSession = buildOutboundSessionContext({
     cfg,
     agentId: sessionAgentId,
@@ -387,11 +392,11 @@ async function prepareAgentCommandExecution(
   const workspaceDir = workspace.dir;
   const runId = opts.runId?.trim() || sessionId;
   const acpManager = getAcpSessionManager();
-  const acpResolution = sessionKey
-    ? acpManager.resolveSession({
-        cfg,
-        sessionKey,
-      })
+  // Resolve existing ACP session metadata only; lazy initialization is deferred
+  // to agentCommandInternal so it runs after send-policy checks, ensuring that
+  // a policy denial never triggers ACP metadata writes or external runtime startup.
+  const acpResolution: AcpSessionResolution | null = sessionKey
+    ? acpManager.resolveSession({ cfg, sessionKey })
     : null;
 
   return {
@@ -418,6 +423,7 @@ async function prepareAgentCommandExecution(
     runId,
     acpManager,
     acpResolution,
+    resolvedAgentCfg,
   };
 }
 
@@ -449,8 +455,9 @@ async function agentCommandInternal(
     agentDir,
     runId,
     acpManager,
-    acpResolution,
+    resolvedAgentCfg,
   } = prepared;
+  let acpResolution = prepared.acpResolution;
   let sessionEntry = prepared.sessionEntry;
 
   try {
@@ -464,6 +471,36 @@ async function agentCommandInternal(
       });
       if (sendPolicy === "deny") {
         throw new Error("send blocked by session policy");
+      }
+    }
+
+    // Lazily initialize ACP session after send-policy passes, so a policy
+    // denial never triggers ACP metadata writes or external runtime startup.
+    if (acpResolution?.kind === "none" && resolvedAgentCfg?.runtime?.type === "acp" && sessionKey) {
+      const acpConfig = resolvedAgentCfg.runtime.acp;
+      const acpAgent = normalizeAgentId(acpConfig?.agent || sessionAgentId);
+      // Check dispatch and agent policy before writing any ACP metadata or starting a runtime.
+      const dispatchPolicyError = resolveAcpDispatchPolicyError(cfg);
+      const agentPolicyError = !dispatchPolicyError
+        ? resolveAcpAgentPolicyError(cfg, acpAgent)
+        : null;
+      if (!dispatchPolicyError && !agentPolicyError) {
+        try {
+          await acpManager.initializeSession({
+            cfg,
+            sessionKey,
+            agent: acpAgent,
+            // Default to "persistent" so TUI sessions carry context across turns.
+            mode: acpConfig?.mode ?? "persistent",
+            cwd: acpConfig?.cwd,
+            backendId: acpConfig?.backend || cfg.acp?.backend,
+          });
+          // Re-resolve after initialization so the ready meta is available for runTurn.
+          acpResolution = acpManager.resolveSession({ cfg, sessionKey });
+        } catch (error) {
+          // Fall back to embedded if ACP initialization fails.
+          log.warn(`ACP initialization failed for ${sessionKey}: ${String(error)}`);
+        }
       }
     }
 
