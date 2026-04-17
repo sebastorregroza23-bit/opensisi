@@ -163,6 +163,174 @@ const CHANNEL_AGNOSTIC_SESSION_SCOPES = new Set([
 ]);
 const CHANNEL_SCOPED_SESSION_SHAPES = new Set(["direct", "dm", "group", "channel"]);
 
+const STARTUP_CONTEXT_PREFIX = "[Startup context loaded by runtime]";
+const SYSTEM_EVENT_LINE_RE = /^System(?: \(untrusted\))?: \[/;
+
+function extractUserMessageText(
+  entry: Record<string, unknown>,
+): { text: string; field: "content-array" | "content-string" | "text"; blockIndex?: number } | null {
+  if (Array.isArray(entry.content)) {
+    for (let i = 0; i < entry.content.length; i++) {
+      const item = entry.content[i];
+      if (item && typeof item === "object") {
+        const block = item as Record<string, unknown>;
+        if (block.type === "text" && typeof block.text === "string") {
+          return { text: block.text, field: "content-array", blockIndex: i };
+        }
+      }
+    }
+    return null;
+  }
+  if (typeof entry.content === "string") {
+    return { text: entry.content, field: "content-string" };
+  }
+  if (typeof entry.text === "string") {
+    return { text: entry.text, field: "text" };
+  }
+  return null;
+}
+
+function stripStartupContextBlock(text: string): string {
+  // Runtime-injected content never has leading whitespace
+  // Only strip if prefix is at absolute start (prevents false positives on indented user messages)
+  if (!text.startsWith(STARTUP_CONTEXT_PREFIX)) {
+    return text;
+  }
+
+  // Find end of startup block (double newline followed by non-startup content)
+  const lines = text.split("\n");
+  let endOfBlockIdx = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim() === "" && i + 1 < lines.length) {
+      const nextLine = lines[i + 1].trim();
+      // Check if next line is startup content marker
+      if (nextLine &&
+          !nextLine.startsWith("[") &&
+          !nextLine.startsWith("BEGIN_") &&
+          !nextLine.startsWith("END_") &&
+          !nextLine.startsWith("```") &&
+          !nextLine.startsWith("Bootstrap ") &&
+          !nextLine.startsWith("Recent ") &&
+          !nextLine.startsWith("Treat ") &&
+          !nextLine.startsWith("Do not ") &&
+          !nextLine.startsWith("You are starting")) {
+        // Found user content after blank line
+        endOfBlockIdx = lines.slice(0, i + 1).join("\n").length;
+        break;
+      }
+    }
+  }
+
+  if (endOfBlockIdx >= 0) {
+    // Return text after blank line separator
+    return text.slice(endOfBlockIdx).trim();
+  }
+
+  // No user content after - entire message is startup block
+  return "";
+}
+
+function stripSystemEventLines(text: string): string {
+  const lines = text.split("\n");
+  let firstUserLineIdx = -1;
+  let seenSystemLine = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (SYSTEM_EVENT_LINE_RE.test(lines[i])) {
+      seenSystemLine = true;
+      continue;
+    }
+    if (seenSystemLine && lines[i].trim() === "") {
+      continue;
+    }
+    if (seenSystemLine) {
+      firstUserLineIdx = i;
+      break;
+    }
+    break;
+  }
+  if (!seenSystemLine) {
+    return text;
+  }
+  if (firstUserLineIdx < 0) {
+    return "";
+  }
+  return lines.slice(firstUserLineIdx).join("\n");
+}
+
+function stripRuntimeContentFromText(text: string): string {
+  const afterSystemStrip = stripSystemEventLines(text);
+  const afterStartupStrip = stripStartupContextBlock(afterSystemStrip);
+
+  // Only trim if we actually removed content
+  if (afterStartupStrip !== text) {
+    return afterStartupStrip.trim();
+  }
+
+  return text;
+}
+
+function stripRuntimeContentFromMessage(
+  message: unknown,
+): { message: unknown; changed: boolean; empty: boolean } {
+  if (!message || typeof message !== "object") {
+    return { message, changed: false, empty: false };
+  }
+  const entry = message as Record<string, unknown>;
+  const role = typeof entry.role === "string" ? entry.role.toLowerCase() : "";
+  if (role !== "user") {
+    return { message, changed: false, empty: false };
+  }
+  const extracted = extractUserMessageText(entry);
+  if (!extracted) {
+    return { message, changed: false, empty: false };
+  }
+  const stripped = stripRuntimeContentFromText(extracted.text);
+  if (stripped === extracted.text) {
+    return { message, changed: false, empty: false };
+  }
+  if (!stripped) {
+    return { message, changed: true, empty: true };
+  }
+  const updated = { ...entry };
+  if (extracted.field === "content-array") {
+    updated.content = (entry.content as unknown[]).map((item, idx) => {
+      if (idx === extracted.blockIndex && item && typeof item === "object") {
+        const block = item as Record<string, unknown>;
+        if (block.type === "text" && typeof block.text === "string") {
+          return { ...block, text: stripped };
+        }
+      }
+      return item;
+    });
+  } else if (extracted.field === "content-string") {
+    updated.content = stripped;
+  } else {
+    updated.text = stripped;
+  }
+  return { message: updated, changed: true, empty: false };
+}
+
+export function stripRuntimeInjectedContent(messages: unknown[]): unknown[] {
+  if (messages.length === 0) {
+    return messages;
+  }
+  let changed = false;
+  const result: unknown[] = [];
+  for (const message of messages) {
+    const res = stripRuntimeContentFromMessage(message);
+    if (res.empty) {
+      changed = true;
+      continue;
+    }
+    if (res.changed) {
+      changed = true;
+    }
+    result.push(res.message);
+  }
+  return changed ? result : messages;
+}
+
 export function resolveEffectiveChatHistoryMaxChars(
   cfg: { gateway?: { webchat?: { chatHistoryMaxChars?: number } } },
   maxChars?: number,
@@ -1639,8 +1807,9 @@ export const chatHandlers: GatewayRequestHandlers = {
     const effectiveMaxChars = resolveEffectiveChatHistoryMaxChars(cfg, maxChars);
     const sliced = rawMessages.length > max ? rawMessages.slice(-max) : rawMessages;
     const sanitized = stripEnvelopeFromMessages(sliced);
+    const withoutRuntimeContent = stripRuntimeInjectedContent(sanitized);
     const normalized = augmentChatHistoryWithCanvasBlocks(
-      sanitizeChatHistoryMessages(sanitized, effectiveMaxChars),
+      sanitizeChatHistoryMessages(withoutRuntimeContent, effectiveMaxChars),
     );
     const maxHistoryBytes = getMaxChatHistoryMessagesBytes();
     const perMessageHardCap = Math.min(CHAT_HISTORY_MAX_SINGLE_MESSAGE_BYTES, maxHistoryBytes);
